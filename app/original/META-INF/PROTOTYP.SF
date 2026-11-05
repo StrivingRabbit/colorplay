@@ -9,7 +9,7 @@ SHA-256-Digest: CoEICQhDvdwD7l0lMgIOAtMWnkt32gIiSWXMyCyqE3A=
 Name: META-INF/BOUNCYCASTLE-LICENSE.txt
 SHA-256-Digest: qTdibiPN57eQYimUyRMTSLqBOpyHjvuvUPFxfkqsWwo=
 
-Name: META-INF/OCARPLAY-RIGHTS-NOTICE.txt
+Name: META-INF/COLORPLAY-RIGHTS-NOTICE.txt
 SHA-256-Digest: aQ4TncpvohRDErSpne/NQAq7XUnHsA9uCk89Z/S5AJg=
 
 Name: classes.dex
@@ -23,4 +23,3 @@ SHA-256-Digest: MhABW9DfF0aGCsTR81eHLgd733BeiWjwE7acStZVT/M=
 
 Name: resources.arsc
 SHA-256-Digest: /bIcV6B5tC6tzAO/PVRHxl2OdGmh0zDayFOfR0R3Wng=
-
