@@ -1322,7 +1322,9 @@
     if-ge v0, v1, :cond_take
 
     .line 29
-    goto :cond_empty2
+    # ColorPlay: partial data (0 < g < c) is NOT a stall — loop back and keep waiting
+    # until a full frame accumulates. Only a truly empty queue (g == 0) emits silence.
+    goto :goto_0
 
     .line 30
     :cond_empty2
