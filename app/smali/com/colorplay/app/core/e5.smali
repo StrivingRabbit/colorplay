@@ -1295,10 +1295,12 @@
 
     .line 20
     .line 21
-    # ColorPlay: wait up to 20ms; on timeout with an empty (but still open) queue,
-    # return a zero-PCM silence frame so the encoder keeps emitting silence AAC and
-    # strict receivers (BMW) don't tear the session down on an audio gap.
-    const-wide/16 v0, 0x14
+    # ColorPlay: wait up to 24ms (just above the 1024/44100 = 23.2ms frame interval)
+    # so silence frames are emitted at the real audio clock rate (~43fps), matching the
+    # encoder's per-frame PTS step. A shorter timeout would send silence faster than its
+    # own PTS advances, growing the receiver's jitter buffer and delaying real audio
+    # after a long gap.
+    const-wide/16 v0, 0x18
 
     .line 22
     invoke-virtual {p0, v0, v1}, Ljava/lang/Object;->wait(J)V
