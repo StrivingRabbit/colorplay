@@ -1244,7 +1244,7 @@
 .end method
 
 .method public declared-synchronized p()Lcom/colorplay/app/core/e5$a;
-    .locals 2
+    .locals 11
 
     .line 1
     monitor-enter p0
@@ -1256,7 +1256,7 @@
 
     .line 3
     .line 4
-    if-eqz v0, :cond_0
+    if-eqz v0, :cond_empty
 
     .line 5
     .line 6
@@ -1264,7 +1264,7 @@
 
     .line 7
     .line 8
-    if-eqz v1, :cond_1
+    if-eqz v1, :cond_take
 
     .line 9
     .line 10
@@ -1272,11 +1272,11 @@
 
     .line 11
     .line 12
-    if-ge v0, v1, :cond_1
+    if-ge v0, v1, :cond_take
 
     .line 13
     .line 14
-    goto :goto_1
+    goto :cond_empty
 
     .line 15
     :catchall_0
@@ -1286,47 +1286,119 @@
     goto :goto_2
 
     .line 17
-    :cond_0
-    :goto_1
+    :cond_empty
     iget-boolean v0, p0, Lcom/colorplay/app/core/e5;->j:Z
 
     .line 18
     .line 19
-    if-nez v0, :cond_1
+    if-nez v0, :cond_take
 
     .line 20
     .line 21
-    invoke-virtual {p0}, Ljava/lang/Object;->wait()V
+    # ColorPlay: wait up to 20ms; on timeout with an empty (but still open) queue,
+    # return a zero-PCM silence frame so the encoder keeps emitting silence AAC and
+    # strict receivers (BMW) don't tear the session down on an audio gap.
+    const-wide/16 v0, 0x14
 
     .line 22
+    invoke-virtual {p0, v0, v1}, Ljava/lang/Object;->wait(J)V
+
     .line 23
+    iget v0, p0, Lcom/colorplay/app/core/e5;->g:I
+
     .line 24
-    goto :goto_0
+    if-eqz v0, :cond_empty2
 
     .line 25
-    :cond_1
-    invoke-direct {p0}, Lcom/colorplay/app/core/e5;->m()Lcom/colorplay/app/core/e5$a;
+    iget-boolean v1, p0, Lcom/colorplay/app/core/e5;->d:Z
 
     .line 26
+    if-eqz v1, :cond_take
+
     .line 27
+    iget v1, p0, Lcom/colorplay/app/core/e5;->c:I
+
     .line 28
+    if-ge v0, v1, :cond_take
+
+    .line 29
+    goto :cond_empty2
+
+    .line 30
+    :cond_empty2
+    iget-boolean v0, p0, Lcom/colorplay/app/core/e5;->j:Z
+
+    .line 31
+    if-nez v0, :cond_take
+
+    .line 32
+    goto :cond_silence
+
+    .line 33
+    :cond_silence
+    iget v0, p0, Lcom/colorplay/app/core/e5;->c:I
+
+    .line 34
+    iget v1, p0, Lcom/colorplay/app/core/e5;->b:I
+
+    .line 35
+    mul-int v2, v0, v1
+
+    .line 36
+    new-array v6, v2, [B
+
+    .line 37
+    new-instance v2, Lcom/colorplay/app/core/e5$a;
+
+    .line 38
+    iget-wide v4, p0, Lcom/colorplay/app/core/e5;->h:J
+
+    .line 39
+    const-wide/16 v8, 0x0
+
+    .line 40
+    const/4 v10, 0x0
+
+    .line 41
+    move-object v3, p0
+
+    .line 42
+    move v7, v0
+
+    .line 43
+    invoke-direct/range {v2 .. v10}, Lcom/colorplay/app/core/e5$a;-><init>(Lcom/colorplay/app/core/e5;J[BIJI)V
+
+    .line 44
+    move-object v0, v2
+
+    .line 45
+    goto :ret
+
+    .line 46
+    :cond_take
+    invoke-direct {p0}, Lcom/colorplay/app/core/e5;->m()Lcom/colorplay/app/core/e5$a;
+
+    .line 47
     move-result-object v0
+
+    .line 48
+    :ret
     :try_end_0
     .catchall {:try_start_0 .. :try_end_0} :catchall_0
 
-    .line 29
+    .line 49
     monitor-exit p0
 
-    .line 30
+    .line 50
     return-object v0
 
-    .line 31
+    .line 51
     :goto_2
     :try_start_1
     monitor-exit p0
     :try_end_1
     .catchall {:try_start_1 .. :try_end_1} :catchall_0
 
-    .line 32
+    .line 52
     throw v0
 .end method
