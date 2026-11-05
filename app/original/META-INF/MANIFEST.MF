@@ -1,0 +1,23 @@
+Manifest-Version: 1.0
+
+Name: AndroidManifest.xml
+SHA-256-Digest: BY5jBlSoRyUIUMu76nhLpO+F9f1iyhK4KBSSPbHGZ6A=
+
+Name: META-INF/BOUNCYCASTLE-LICENSE.txt
+SHA-256-Digest: ieYeRNzdW/EoRG/NuLKt9B1ZfVxaPeJekcC2gq9xDtg=
+
+Name: META-INF/OCARPLAY-RIGHTS-NOTICE.txt
+SHA-256-Digest: hdqFL4VohDUMQ+jnkuqySCkkzloDWB2U5xPW2JEG1m8=
+
+Name: classes.dex
+SHA-256-Digest: YgcRDuqeIPnAwXhK9oBT3KhGqoXJpA3xVTTI7YNke0A=
+
+Name: res/drawable-nodpi-v4/sponsor_alipay.jpg
+SHA-256-Digest: 6KE+f6BNRqJg+REhZaSzFi3GsFGHRYSvDibiORjD2t0=
+
+Name: res/drawable/ic_launcher.xml
+SHA-256-Digest: +oTt7JWg4cUFF0Rk2w0d4YBG5yFKM7r6p9xAIZVt1xI=
+
+Name: resources.arsc
+SHA-256-Digest: YcqxTx88QmzfKiUF9DN2V26BjpWtIf3+84zesycAVtY=
+

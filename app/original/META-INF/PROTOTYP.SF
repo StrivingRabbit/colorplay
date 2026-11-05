@@ -1,0 +1,26 @@
+Signature-Version: 1.0
+Created-By: 1.0 (Android)
+SHA-256-Digest-Manifest: 4g640grfyo85djyF26Sw+MTgub2oVHd52QEaivj6cSM=
+X-Android-APK-Signed: 2, 3
+
+Name: AndroidManifest.xml
+SHA-256-Digest: CoEICQhDvdwD7l0lMgIOAtMWnkt32gIiSWXMyCyqE3A=
+
+Name: META-INF/BOUNCYCASTLE-LICENSE.txt
+SHA-256-Digest: qTdibiPN57eQYimUyRMTSLqBOpyHjvuvUPFxfkqsWwo=
+
+Name: META-INF/OCARPLAY-RIGHTS-NOTICE.txt
+SHA-256-Digest: aQ4TncpvohRDErSpne/NQAq7XUnHsA9uCk89Z/S5AJg=
+
+Name: classes.dex
+SHA-256-Digest: mbnp348P1/ijYh/npYaSb5awRbGPWNNTup1QsTxpdQQ=
+
+Name: res/drawable-nodpi-v4/sponsor_alipay.jpg
+SHA-256-Digest: o5cqp+Lan6FzQHGSCdsx6Ya4gGxomEfO+Ao262s1sJQ=
+
+Name: res/drawable/ic_launcher.xml
+SHA-256-Digest: MhABW9DfF0aGCsTR81eHLgd733BeiWjwE7acStZVT/M=
+
+Name: resources.arsc
+SHA-256-Digest: /bIcV6B5tC6tzAO/PVRHxl2OdGmh0zDayFOfR0R3Wng=
+

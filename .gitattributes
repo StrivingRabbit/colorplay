@@ -1,0 +1,20 @@
+# 二进制资源：不参与文本 diff
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.webp  binary
+*.arsc  binary
+*.dex   binary
+*.apk   binary
+*.idsig binary
+*.keystore binary
+*.SF   binary
+*.RSA  binary
+
+# 需要按文本追踪、方便 review 的源码
+*.smali text
+*.java  text
+*.xml   text
+*.yml   text
+*.md    text
+*.sh    text

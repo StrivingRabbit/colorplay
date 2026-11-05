@@ -1,0 +1,30 @@
+# ---------- 系统 / 编辑器 ----------
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# ---------- Android 产物（按要求排除 apk）----------
+*.apk
+*.idsig
+*.ap_
+dist/
+build/
+
+# ---------- 反编译 / 编译中间产物 ----------
+app/build/
+*.dex
+*.class
+*.arsc
+*.bak
+*.orig
+*.log
+_strings.txt
+
+# ---------- 签名密钥与口令（本地保留，绝不入库）----------
+*.keystore
+*.jks
+keystore.properties
+
+# ---------- 本地工作数据 ----------
+.workbuddy/

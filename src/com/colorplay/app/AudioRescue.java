@@ -1,0 +1,673 @@
+package com.colorplay.app;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 音频自愈看门狗。
+ *
+ * <h3>要解决的现网问题</h3>
+ * 会话刚建立时，车机侧音频 UDP 端口常常还没准备好，第一个音频包会失败：
+ *
+ * <pre>
+ * AUDIO_READY MEDIA 44100/2/16 stream=100 type=media main_owned=true
+ * AUDIO_SENDER_FAILURE channel=MEDIA codec=PCM16 phase=UDP_SEND cause=ErrnoException sent_packets=1
+ * AUDIO_OUTPUT_FAILURE phase=AUDIO_PCM16_UDP_SEND
+ * AUDIO_SENDER_UNAVAILABLE channel=MEDIA video_retained=true
+ * </pre>
+ *
+ * 原程序把这当成「音频不可用」，整个会话不再尝试，于是全程无声；
+ * 只有用户手动去点「恢复车机声音」（或打一通电话触发原生音频通道重启）才会恢复。
+ * 实测同一路 PCM16 在重新建立音频流之后完全正常，所以这不是编解码能力问题，
+ * 而是「一次失败即永久放弃」。
+ *
+ * <h3>做法</h3>
+ * 只做一件事：发现音频没有真正送出去时，按退避时间表重复触发与按钮完全相同的恢复入口
+ * （RESUME_AUDIO -> t2() -> i0.X1()），一旦确认恢复立即停止。
+ * 不修改音频链路内部任何状态，不改变编解码选择。
+ *
+ * <h3>判定依据</h3>
+ * <ul>
+ *   <li>失败标记：AUDIO_RESOURCE_NOT_OWNED / AUDIO_USER_REQUEST_REJECTED /
+ *       AUDIO_SENDER_UNAVAILABLE / AUDIO_OUTPUT_FAILURE / AUDIO_DECLARATION_REJECTED</li>
+ *   <li>恢复确认：AUDIO_FLOW 的 sent_packets_total 开始增长</li>
+ *   <li>心跳：AUDIO_FLOW 本身每 5 秒一条；13 秒不来即认为发送线程停摆</li>
+ * </ul>
+ *
+ * <h3>为什么用「包数增长」而不是「包数不变」来触发</h3>
+ * 用户暂停音乐时包数同样不增长，若据此重试会和用户操作打架。
+ * 因此只在出现明确失败标记时才进入重试链；包数只用于「确认已经恢复」和诊断输出。
+ */
+public final class AudioRescue {
+
+    private static final String PREFS = "wireless-session-status";
+    private static final String ACTION = "com.colorplay.app.RESUME_AUDIO";
+
+    /**
+     * 重试时间表（毫秒）。首次失败多半是车机端口未就绪，2 秒后基本就绪；
+     * 后续节点覆盖「通话占用音频资源」这类需要等待的情况，总计约 104 秒。
+     */
+    private static final long[] RETRY_MS = {2000L, 4000L, 8000L, 15000L, 30000L, 45000L};
+
+    /**
+     * AUDIO_FLOW 约 5 秒一条。取 20 秒作为判定阈值：
+     * 既能在会话被 close() 后及时发现，又不会因为启动阶段原生音频晚几秒就误判。
+     */
+    private static final long STALL_MS = 20000L;
+
+    /** 包数在该时长内有增长即视为「确实在出声」，用于提前结束重试链 */
+    private static final long HEALTHY_WINDOW_MS = 15000L;
+
+    /** 自己的日志最多缓存几条，供下一次日志回调带出去 */
+    private static final int OUTBOX_MAX = 4;
+
+    /**
+     * 单次会话内最多启动几条重试链。
+     * 没有这个上限就会出现「重试被拒 -> 被拒日志再次触发重试」的死循环，
+     * 一旦音频确实修不好（比如车机不支持该路音频），就会无限重试耗电。
+     */
+    private static final int MAX_CHAINS = 3;
+
+    /** 我们自己发出的恢复请求，在此时长内的拒绝结果不再当作新的触发源 */
+    private static final long SELF_REQUEST_GRACE_MS = 3000L;
+
+    /** 连续正常超过该时长后，把已用重试链次数清零（长会话中途再次出故障仍可救） */
+    private static final long HEALTHY_RESET_MS = 60000L;
+
+    private static final Handler HANDLER = new Handler(Looper.getMainLooper());
+
+    private static final Runnable STEP = new Runnable() {
+        @Override
+        public void run() {
+            step();
+        }
+    };
+
+    private static Context appCtx;
+
+    /* ---- 重试链状态 ---- */
+    private static boolean pending;
+    private static int attempt;
+    private static String pendingReason = "";
+
+    /* ---- 心跳 / 包计数 ---- */
+    private static long lastBeatAt;
+    private static boolean everBeat;
+    private static long lastPackets = -1L;
+    private static long lastAdvanceAt;
+    private static int stuckWindows;
+
+    /* ---- 停滞诊断（心跳彻底没了才会用到） ---- */
+    private static boolean stallReported;
+    private static long stallSinceAt;
+    private static int stallCount;
+
+    /* ---- 状态位清理 ---- */
+    private static boolean troubleSeen;
+    private static boolean stateCleared;
+
+    /* ---- 防自激 ---- */
+    private static int chains;
+    private static long lastResumeSentAt;
+    private static long healthySinceAt;
+
+    /* ---- 服务实例（仅用于调用重建桥接，弱引用避免泄漏） ---- */
+    private static java.lang.ref.WeakReference<Object> svcRef;
+    private static java.lang.reflect.Method rebuildMethod;
+    private static Class<?> rebuildClass;
+    private static int fmtRate = 44100;
+    private static int fmtChannels = 2;
+    private static int fmtBits = 16;
+
+    /* ---- 待带出的日志 ---- */
+    private static final List<String> OUTBOX = new ArrayList<String>(OUTBOX_MAX);
+
+    private AudioRescue() {
+    }
+
+    /* ============================ 对外入口 ============================ */
+
+    /**
+     * 日志回调统一入口：每来一行日志调用一次。
+     *
+     * @return 需要写进日志的诊断文本；null 表示这一行不需要附加诊断
+     */
+    public static synchronized String onLog(Context ctx, String line) {
+        if (line == null || line.length() < 2) {
+            return null;
+        }
+        if (ctx != null) {
+            /* 服务实例只在变化时更新，避免每行日志都新建一次弱引用 */
+            Object cur = svcRef == null ? null : svcRef.get();
+            if (cur != ctx) {
+                svcRef = new java.lang.ref.WeakReference<Object>(ctx);
+            }
+            if (appCtx == null) {
+                appCtx = app(ctx);
+            }
+        }
+        /* 绝大多数日志不是 A 开头，先做一次字符判断，避免逐条做字符串比较 */
+        if (line.charAt(0) == 'A') {
+            String out = inspect(line);
+            if (out != null) {
+                return out;
+            }
+        }
+        String queued = pollOutbox();
+        if (queued != null) {
+            return queued;
+        }
+        String stall = checkStall();
+        if (stall != null) {
+            /* 发送线程彻底停摆：同样值得尝试一次恢复 */
+            if (!pending) {
+                schedule("stall");
+            }
+            return stall;
+        }
+        return null;
+    }
+
+    /**
+     * 兼容旧钩子：音频资源声明被拒 / 用户恢复请求被拒时调用。
+     * 与 onLog 内部走同一条重试链，重复调用无副作用。
+     */
+    public static synchronized void onClaimDenied(Context ctx) {
+        if (ctx != null) {
+            svcRef = new java.lang.ref.WeakReference<Object>(ctx);
+            appCtx = app(ctx);
+        }
+        troubleSeen = true;
+        stateCleared = false;
+        schedule("claim_denied");
+    }
+
+    /** 会话结束时由服务调用，清干净全部状态。 */
+    public static synchronized void onSessionEnd() {
+        reset();
+    }
+
+    /* ============================ 日志解析 ============================ */
+
+    /** 返回需要立刻写出的诊断文本；null 表示无需输出 */
+    private static String inspect(String line) {
+        /* 自己写出去的诊断行不要再被解析，避免自激 */
+        if (line.startsWith("AUDIO_RESCUE") || line.startsWith("AUDIO_FLOW_STALL")
+                || line.startsWith("AUDIO_STATE_CLEARED")) {
+            return null;
+        }
+
+        if (line.startsWith("AUDIO_FLOW ")) {
+            onFlow(line);
+            String queued = pollOutbox();
+            return queued;
+        }
+
+        if (line.startsWith("AUDIO_READY")) {
+            parseFormat(line);
+            /* 音频通道已建立：从这里开始计时心跳。
+               若随后迟迟没有 AUDIO_FLOW，说明通道又被关掉了（发送失败会 close），
+               停滞检测能在 13 秒后兜住这种情况。 */
+            if (!everBeat) {
+                everBeat = true;
+                lastBeatAt = SystemClock.elapsedRealtime();
+            }
+            return null;
+        }
+
+        if (line.startsWith("AUDIO_RESOURCE_NOT_OWNED")
+                || line.startsWith("AUDIO_USER_REQUEST_REJECTED")
+                || line.startsWith("AUDIO_SENDER_UNAVAILABLE")
+                || line.startsWith("AUDIO_OUTPUT_FAILURE")
+                || line.startsWith("AUDIO_DECLARATION_REJECTED")) {
+            /* 我们自己刚发出的恢复请求被拒，是重试链自身的回声，不能再当触发源，
+               否则会出现「拒绝 -> 重试 -> 再拒绝」的自激循环 */
+            if (lastResumeSentAt > 0L
+                    && SystemClock.elapsedRealtime() - lastResumeSentAt < SELF_REQUEST_GRACE_MS) {
+                return null;
+            }
+            troubleSeen = true;
+            /* 新一轮故障：允许在恢复后再次清理过期状态 */
+            stateCleared = false;
+            String queued = schedule(reasonOf(line));
+            if (queued != null) {
+                return queued;
+            }
+            return pollOutbox();
+        }
+
+        return null;
+    }
+
+    private static String reasonOf(String line) {
+        if (line.startsWith("AUDIO_SENDER_UNAVAILABLE")) {
+            return "sender_unavailable";
+        }
+        if (line.startsWith("AUDIO_OUTPUT_FAILURE")) {
+            return "output_failure";
+        }
+        if (line.startsWith("AUDIO_USER_REQUEST_REJECTED")) {
+            return "user_request_rejected";
+        }
+        if (line.startsWith("AUDIO_DECLARATION_REJECTED")) {
+            return "declaration_rejected";
+        }
+        return "claim_denied";
+    }
+
+    /** 处理一条 AUDIO_FLOW：刷新心跳、看包数是否真的在增长 */
+    private static void onFlow(String line) {
+        long now = SystemClock.elapsedRealtime();
+        lastBeatAt = now;
+        if (!everBeat) {
+            everBeat = true;
+            stuckWindows = 0;
+            lastPackets = -1L;
+            lastAdvanceAt = 0L;
+        }
+        long packets = readLong(line, "sent_packets_total=");
+        if (packets < 0L) {
+            return;
+        }
+        if (lastPackets >= 0L && packets > lastPackets) {
+            /* 确认在真出声：结束重试链、清计数、顺手清掉过期的失败状态 */
+            lastAdvanceAt = now;
+            stuckWindows = 0;
+            stallCount = 0;
+            stallReported = false;
+            stallSinceAt = 0L;
+            if (healthySinceAt == 0L) {
+                healthySinceAt = now;
+            } else if (now - healthySinceAt >= HEALTHY_RESET_MS) {
+                /* 长时间稳定出声后清零，长会话中途再次出故障仍可自愈 */
+                chains = 0;
+                healthySinceAt = now;
+            }
+            if (pending) {
+                pending = false;
+                HANDLER.removeCallbacks(STEP);
+            }
+            clearStaleState();
+        } else {
+            healthySinceAt = 0L;
+            if (stuckWindows < 1000) {
+                stuckWindows++;
+            }
+        }
+        lastPackets = packets;
+    }
+
+    /** 音频已确认恢复时，把残留的失败状态清掉，避免界面一直显示「声音不可用」 */
+    private static void clearStaleState() {
+        if (!troubleSeen || stateCleared) {
+            return;
+        }
+        Context c = appCtx;
+        if (c == null) {
+            return;
+        }
+        try {
+            SharedPreferences sp = c.getSharedPreferences(PREFS, 0);
+            String state = sp.getString("audio_state", "");
+            if ("unavailable".equals(state) || "needs_user".equals(state)) {
+                sp.edit().putString("audio_state", "").apply();
+                pushOutbox("AUDIO_STATE_CLEARED was=" + state
+                        + " note=audio-packets-flowing-again");
+                stateCleared = true;
+            } else if (state == null || state.length() == 0) {
+                /* 本来就是正常态，无需再查 */
+                stateCleared = true;
+            }
+            /* 其它取值（如 negotiating）说明状态机还在动，留待下次再看 */
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /* ============================ 会话重建 ============================ */
+
+    /**
+     * 从 AUDIO_READY 行解析格式，例如 {@code AUDIO_READY MEDIA 44100/2/16 stream=100}。
+     * 重建会话时必须沿用原格式，否则原生音频会被迫重新协商。
+     */
+    private static void parseFormat(String line) {
+        try {
+            int i = line.indexOf("MEDIA ");
+            if (i < 0) {
+                return;
+            }
+            i += 6;
+            int n = line.length();
+            int field = 0;
+            int val = 0;
+            boolean any = false;
+            int rate = 0;
+            int ch = 0;
+            int bits = 0;
+            while (i < n) {
+                char c = line.charAt(i);
+                if (c >= '0' && c <= '9') {
+                    val = val * 10 + (c - '0');
+                    any = true;
+                } else if (c == '/') {
+                    if (field == 0) {
+                        rate = val;
+                    } else if (field == 1) {
+                        ch = val;
+                    }
+                    field++;
+                    val = 0;
+                    any = false;
+                } else {
+                    break;
+                }
+                i++;
+            }
+            if (field == 2 && any) {
+                bits = val;
+            }
+            if (rate >= 8000 && rate <= 192000) {
+                fmtRate = rate;
+            }
+            if (ch >= 1 && ch <= 8) {
+                fmtChannels = ch;
+            }
+            if (bits == 8 || bits == 16 || bits == 24 || bits == 32) {
+                fmtBits = bits;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 需要重建音频会话的原因。
+     * <ul>
+     *   <li>sender_unavailable / output_failure：发送失败会 close() 会话，必须重建；
+     *       此时只发「恢复音频」只会得到 SOURCE_NOT_READY。</li>
+     *   <li>stall：AUDIO_FLOW 心跳停了 20 秒。该心跳与是否播放无关（暂停时仍会打印），
+     *       停了说明通道已经不在，同样需要重建。</li>
+     * </ul>
+     * 资源类原因（claim_denied / user_request_rejected）不动会话，只重新申请，
+     * 避免在通话占用音频资源期间反复拆建通道。
+     */
+    private static boolean needsRebuild() {
+        return "sender_unavailable".equals(pendingReason)
+                || "output_failure".equals(pendingReason)
+                || "stall".equals(pendingReason);
+    }
+
+    /**
+     * 调用服务上的重建桥接 z9(rate, channels, bits)，内部走 I2() ——
+     * 与「原生音频重新初始化」完全同一条路径，会新建音频会话与 DatagramSocket。
+     *
+     * <p>注意：这里会创建 socket 并通过控制通道发请求，属于阻塞 I/O，
+     * 必须在工作线程调用，不能放在主线程。</p>
+     */
+    private static boolean callRebuild(Object svc, int rate, int channels, int bits) {
+        if (svc == null) {
+            return false;
+        }
+        try {
+            Class<?> cls = svc.getClass();
+            java.lang.reflect.Method m = rebuildMethod;
+            if (m == null || rebuildClass != cls) {
+                m = cls.getMethod("z9", int.class, int.class, int.class);
+                rebuildMethod = m;
+                rebuildClass = cls;
+            }
+            m.invoke(svc, rate, channels, bits);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /* ============================ 重试链 ============================ */
+    /** 安排一次重试链；已在链上则只返回 null（不叠加、不重复报日志） */
+    private static String schedule(String reason) {
+        Context c = appCtx;
+        if (c == null) {
+            return null;
+        }
+        if (!isRunning(c)) {
+            reset();
+            return null;
+        }
+        if (pending) {
+            return null;
+        }
+        if (chains >= MAX_CHAINS) {
+            return null;
+        }
+        chains++;
+        pending = true;
+        attempt = 0;
+        pendingReason = reason;
+        HANDLER.removeCallbacks(STEP);
+        HANDLER.postDelayed(STEP, RETRY_MS[0]);
+        return "AUDIO_RESCUE_SCHEDULED reason=" + reason
+                + " chain=" + chains + "/" + MAX_CHAINS
+                + " first_delay_ms=" + RETRY_MS[0]
+                + " max_attempts=" + RETRY_MS.length;
+    }
+
+    /**
+     * 一次重试动作。
+     *
+     * <p>重建会话会创建 socket 并走控制通道，是阻塞 I/O，因此这里只在持锁状态下
+     * 取出参数就立刻放锁，真正的动作交给工作线程，最后回到 {@link #finish} 收尾。
+     * 这样日志线程最多被阻塞一次参数拷贝，不会因为 I/O 卡住。</p>
+     */
+    private static void step() {
+        final Context c;
+        final Object svc;
+        final int n;
+        final boolean rebuild;
+        final int rate;
+        final int channels;
+        final int bits;
+        final String reason;
+        final long packets;
+        final int stuck;
+        synchronized (AudioRescue.class) {
+            c = appCtx;
+            if (c == null) {
+                pending = false;
+                return;
+            }
+            if (!isRunning(c)) {
+                reset();
+                return;
+            }
+            if (isHealthy()) {
+                pending = false;
+                return;
+            }
+            attempt++;
+            n = attempt;
+            rebuild = needsRebuild();
+            rate = fmtRate;
+            channels = fmtChannels;
+            bits = fmtBits;
+            reason = pendingReason;
+            packets = lastPackets;
+            stuck = stuckWindows;
+            svc = svcRef == null ? null : svcRef.get();
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                /* 发送失败会 close() 会话，仅发「恢复音频」只会得到 SOURCE_NOT_READY，
+                   所以先重建会话、再申请音频资源，顺序不能反。 */
+                boolean rebuilt = rebuild && callRebuild(svc, rate, channels, bits);
+                boolean sent = sendResume(c);
+                finish(n, reason, rebuilt, sent, rate, channels, bits, packets, stuck);
+            }
+        }, "ocarplay-audio-rescue");
+        try {
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable th) {
+            synchronized (AudioRescue.class) {
+                pending = false;
+            }
+        }
+    }
+
+    /** 工作线程收尾：记录诊断、安排下一次重试 */
+    private static synchronized void finish(int n, String reason, boolean rebuilt, boolean sent,
+                                            int rate, int channels, int bits,
+                                            long packets, int stuck) {
+        if (!pending) {
+            /* 期间已经恢复或会话已结束，不再继续 */
+            return;
+        }
+        if (sent) {
+            lastResumeSentAt = SystemClock.elapsedRealtime();
+        }
+        pushOutbox("AUDIO_RESCUE_ATTEMPT n=" + n + "/" + RETRY_MS.length
+                + " reason=" + reason
+                + " rebuilt=" + rebuilt
+                + " resume_sent=" + sent
+                + " fmt=" + rate + "/" + channels + "/" + bits
+                + " packets_total=" + packets
+                + " stuck_windows=" + stuck);
+        if (n < RETRY_MS.length) {
+            HANDLER.postDelayed(STEP, RETRY_MS[n]);
+        } else {
+            pending = false;
+            pushOutbox("AUDIO_RESCUE_GAVE_UP reason=" + reason
+                    + " attempts=" + n
+                    + " packets_total=" + packets);
+        }
+    }
+
+    private static boolean sendResume(Context c) {
+        try {
+            Intent it = new Intent();
+            it.setClassName(c, "com.colorplay.app.WirelessCarPlayService");
+            it.setAction(ACTION);
+            c.startService(it);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean isHealthy() {
+        return lastAdvanceAt > 0L
+                && SystemClock.elapsedRealtime() - lastAdvanceAt < HEALTHY_WINDOW_MS;
+    }
+
+    /* ============================ 停滞诊断 ============================ */
+
+    private static String checkStall() {
+        if (!everBeat || stallReported) {
+            return null;
+        }
+        long now = SystemClock.elapsedRealtime();
+        long age = now - lastBeatAt;
+        if (age < STALL_MS) {
+            return null;
+        }
+        stallReported = true;
+        stallSinceAt = lastBeatAt;
+        stallCount++;
+        return "AUDIO_FLOW_STALL no_heartbeat_ms=" + age
+                + " stall_count=" + stallCount
+                + " packets_total=" + lastPackets
+                + " note=audio-send-heartbeat-stopped";
+    }
+
+    /* ============================ 工具 ============================ */
+
+    private static boolean isRunning(Context c) {
+        try {
+            return c.getSharedPreferences(PREFS, 0).getBoolean("running", false);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 从 key= 后面读一个十进制长整数；找不到返回 -1 */
+    private static long readLong(String s, String key) {
+        int i = s.indexOf(key);
+        if (i < 0) {
+            return -1L;
+        }
+        i += key.length();
+        int n = s.length();
+        long v = 0L;
+        boolean any = false;
+        while (i < n) {
+            char ch = s.charAt(i);
+            if (ch < '0' || ch > '9') {
+                break;
+            }
+            v = v * 10L + (ch - '0');
+            any = true;
+            i++;
+            if (v > 100000000000L) {
+                return -1L;
+            }
+        }
+        return any ? v : -1L;
+    }
+
+    private static void pushOutbox(String s) {
+        if (s == null || s.length() == 0) {
+            return;
+        }
+        if (OUTBOX.size() >= OUTBOX_MAX) {
+            OUTBOX.remove(0);
+        }
+        OUTBOX.add(s);
+    }
+
+    private static String pollOutbox() {
+        if (OUTBOX.isEmpty()) {
+            return null;
+        }
+        return OUTBOX.remove(0);
+    }
+
+    private static void reset() {
+        HANDLER.removeCallbacks(STEP);
+        pending = false;
+        attempt = 0;
+        pendingReason = "";
+        everBeat = false;
+        lastBeatAt = 0L;
+        lastPackets = -1L;
+        lastAdvanceAt = 0L;
+        stuckWindows = 0;
+        stallReported = false;
+        stallSinceAt = 0L;
+        stallCount = 0;
+        troubleSeen = false;
+        stateCleared = false;
+        chains = 0;
+        lastResumeSentAt = 0L;
+        healthySinceAt = 0L;
+        svcRef = null;
+        fmtRate = 44100;
+        fmtChannels = 2;
+        fmtBits = 16;
+        OUTBOX.clear();
+    }
+
+    private static Context app(Context ctx) {
+        try {
+            Context a = ctx.getApplicationContext();
+            return a != null ? a : ctx;
+        } catch (Throwable t) {
+            return ctx;
+        }
+    }
+}
