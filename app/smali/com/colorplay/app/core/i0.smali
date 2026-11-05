@@ -8446,8 +8446,9 @@
     if-eqz v7, :cond_6
 
     .line 11
-    invoke-static {v3}, Lcom/colorplay/app/core/i0;->T1(Lcom/colorplay/app/core/i0$d;)V
-
+    # ColorPlay: drop the encoder reset on PCM-skip. The AAC MediaCodec is stream-based
+    # and generates its own PTS, so resetting it here only causes a backpressure storm
+    # (nav TTS flips source rate 44100->48000 -> queue skip -> reset -> more skip).
     iget-wide v7, v3, Lcom/colorplay/app/core/i0$d;->s:J
 
     invoke-virtual {v0}, Lcom/colorplay/app/core/e5$a;->e()J
