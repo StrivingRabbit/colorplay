@@ -15338,19 +15338,7 @@
     .line 798
     .line 799
     .line 800
-    iget-object v2, v0, Lcom/colorplay/app/MainActivity;->y:Landroid/widget/LinearLayout;
-
-    .line 801
-    .line 802
-    iget-object v5, v0, Lcom/colorplay/app/MainActivity;->Q:Landroid/widget/CompoundButton;
-
-    .line 803
-    .line 804
-    invoke-virtual {v2, v5}, Landroid/view/ViewGroup;->addView(Landroid/view/View;)V
-
     invoke-direct {v0}, Lcom/colorplay/app/MainActivity;->setupAutoConnectSwitch()V
-
-    invoke-direct {v0}, Lcom/colorplay/app/MainActivity;->setupDarkSwitch()V
 
     .line 805
     .line 806
@@ -15394,6 +15382,15 @@
 
     .line 827
     iput-object v2, v0, Lcom/colorplay/app/MainActivity;->o:Landroid/widget/Button;
+
+    # 画面与外观类整体后移到连接类之后，避免与自动连接项混在一起
+    iget-object v2, v0, Lcom/colorplay/app/MainActivity;->y:Landroid/widget/LinearLayout;
+
+    iget-object v5, v0, Lcom/colorplay/app/MainActivity;->Q:Landroid/widget/CompoundButton;
+
+    invoke-virtual {v2, v5}, Landroid/view/ViewGroup;->addView(Landroid/view/View;)V
+
+    invoke-direct {v0}, Lcom/colorplay/app/MainActivity;->setupDarkSwitch()V
 
     .line 828
     .line 829
