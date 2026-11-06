@@ -66,11 +66,48 @@ public final class SettingRow {
     }
 
     /** 更新已有设置行的标题与状态（例如状态从「去设置」变成「已允许」）。 */
-    public static void update(TextView row, Activity a, String title, String state, boolean highlight) {
-        if (row == null || a == null) {
+    public static void update(TextView row, Context ctx, String title, String state, boolean highlight) {
+        if (row == null || ctx == null) {
             return;
         }
-        row.setText(buildText(title, state, highlight, isDark(a)));
+        row.setText(buildText(title, state, highlight, isDark(ctx)));
+    }
+
+    /**
+     * 遍历页面里所有以 title 开头的设置行并刷新状态。
+     * 用于「从系统设置页 / 设备选择器返回」后同步状态，避免行文字与实际不符。
+     */
+    public static void refreshAll(Activity a, String title, String state, boolean highlight) {
+        if (a == null || title == null) {
+            return;
+        }
+        try {
+            ViewGroup root = (ViewGroup) a.findViewById(android.R.id.content);
+            if (root != null) {
+                refreshRows(root, a, title, state, highlight, 0);
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void refreshRows(ViewGroup g, Context ctx, String title,
+                                    String state, boolean highlight, int depth) {
+        if (g == null || depth > 12) {
+            return;
+        }
+        // 只认「标题 + 4 空格 + 状态」这种本组件生成的格式，避免误改正文里含标题的文本
+        String prefix = title + "    ";
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View c = g.getChildAt(i);
+            if (c instanceof TextView) {
+                CharSequence t = ((TextView) c).getText();
+                if (t != null && t.toString().startsWith(prefix)) {
+                    update((TextView) c, ctx, title, state, highlight);
+                }
+            } else if (c instanceof ViewGroup) {
+                refreshRows((ViewGroup) c, ctx, title, state, highlight, depth + 1);
+            }
+        }
     }
 
     private static CharSequence buildText(String title, String state, boolean highlight, boolean dark) {

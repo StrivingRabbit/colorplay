@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentSender;
 import android.content.SharedPreferences;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -29,6 +30,10 @@ public final class CompanionPairing {
     private static final String PREFS = "wireless-ui";
     private static final String KEY_ADDR = "selected_address";
     private static final String TITLE = "配对车机";
+    /** 防重入：1 秒内重复点击只触发一次，避免选择器叠开。 */
+    private static final long REENTRY_GUARD_MS = 1000L;
+
+    private static volatile long sLastPairAt = 0L;
 
     private CompanionPairing() {
     }
@@ -43,6 +48,10 @@ public final class CompanionPairing {
         }
     }
 
+    private static String stateFor(Context c) {
+        return currentAddr(c).isEmpty() ? "选择设备 ›" : "已选择 ›";
+    }
+
     /** 与开关同风格的设置行：未选时提示「选择设备 ›」，已选时显示「已选择 ›」。 */
     public static void addButton(final Activity activity, ViewGroup parent) {
         if (activity == null || parent == null) {
@@ -50,8 +59,7 @@ public final class CompanionPairing {
         }
         try {
             boolean has = !currentAddr(activity).isEmpty();
-            TextView row = SettingRow.create(activity, TITLE,
-                    has ? "已选择 ›" : "选择设备 ›", !has,
+            TextView row = SettingRow.create(activity, TITLE, stateFor(activity), !has,
                     new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
@@ -71,6 +79,13 @@ public final class CompanionPairing {
         if (activity == null) {
             return;
         }
+        // 防重入：连点不会叠开多个选择器
+        long now = SystemClock.elapsedRealtime();
+        if (now - sLastPairAt < REENTRY_GUARD_MS) {
+            return;
+        }
+        sLastPairAt = now;
+
         try {
             CompanionDeviceManager cdm =
                     activity.getSystemService(CompanionDeviceManager.class);
@@ -106,28 +121,74 @@ public final class CompanionPairing {
         }
     }
 
-    /** 由 MainActivity.onActivityResult 转交：配对成功则记为目标车机。 */
+    /** 由 MainActivity.onActivityResult 转交：配对成功则记为目标车机并刷新行状态。 */
     public static void onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
         if (activity == null || requestCode != REQUEST_COMPANION
-                || resultCode != Activity.RESULT_OK || data == null) {
+                || resultCode != Activity.RESULT_OK) {
             return;
         }
         try {
-            Object o = data.getParcelableExtra(CompanionDeviceManager.EXTRA_DEVICE);
-            if (!(o instanceof android.bluetooth.BluetoothDevice)) {
-                Log.w(TAG, "no EXTRA_DEVICE");
-                return;
+            String addr = null;
+            if (data != null) {
+                Object o = data.getParcelableExtra(CompanionDeviceManager.EXTRA_DEVICE);
+                if (o instanceof android.bluetooth.BluetoothDevice) {
+                    addr = ((android.bluetooth.BluetoothDevice) o).getAddress();
+                }
             }
-            String addr = ((android.bluetooth.BluetoothDevice) o).getAddress();
             if (addr == null || addr.isEmpty()) {
+                // 兜底：部分系统不回传 EXTRA_DEVICE，从已配对列表取最后一条
+                addr = lastAssociationAddress(activity);
+            }
+            if (addr == null || addr.isEmpty()) {
+                Log.w(TAG, "no device address from result or associations");
                 return;
             }
             SharedPreferences p = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             p.edit().putString(KEY_ADDR, addr).apply();
             Toast.makeText(activity, "已记录车机：" + addr, Toast.LENGTH_SHORT).show();
             Log.i(TAG, "pairing saved addr=" + addr);
+            refresh(activity);
         } catch (Throwable t) {
             Log.w(TAG, "onActivityResult failed", t);
+        }
+    }
+
+    /** 按当前 selected_address 刷新「配对车机」行（onResume / 配对成功后调用）。 */
+    public static void refresh(Activity a) {
+        if (a == null) {
+            return;
+        }
+        boolean has = !currentAddr(a).isEmpty();
+        SettingRow.refreshAll(a, TITLE, stateFor(a), !has);
+    }
+
+    /**
+     * 从系统已配对列表取最后一条设备地址。
+     * API 33+ 返回 AssociationInfo，低版本返回 String，两种都兼容。
+     */
+    private static String lastAssociationAddress(Activity a) {
+        try {
+            CompanionDeviceManager cdm = a.getSystemService(CompanionDeviceManager.class);
+            if (cdm == null) {
+                return null;
+            }
+            java.util.List<?> list = cdm.getAssociations();
+            if (list == null || list.isEmpty()) {
+                return null;
+            }
+            Object item = list.get(list.size() - 1);
+            if (item instanceof android.companion.AssociationInfo) {
+                android.net.MacAddress mac =
+                        ((android.companion.AssociationInfo) item).getDeviceMacAddress();
+                return mac == null ? null : mac.toString();
+            }
+            if (item instanceof String) {
+                return (String) item;
+            }
+            return null;
+        } catch (Throwable t) {
+            Log.w(TAG, "lastAssociationAddress failed", t);
+            return null;
         }
     }
 }

@@ -92,6 +92,15 @@ public final class BatteryExemption {
         }
     }
 
+    /** 按当前电池优化状态刷新「后台自动连接」行（onResume 时调用，同步从设置页返回后的状态）。 */
+    public static void refresh(Activity a) {
+        if (a == null) {
+            return;
+        }
+        boolean allowed = isIgnoring(a);
+        SettingRow.refreshAll(a, TITLE, allowed ? "已允许" : "去设置 ›", !allowed);
+    }
+
     /** 已允许状态下点击的轻提示：10 分钟内只弹一次，避免每次点击都打扰。 */
     private static void maybeToast(Activity a) {
         long now = System.currentTimeMillis();

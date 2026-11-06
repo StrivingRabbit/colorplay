@@ -16440,6 +16440,10 @@
     .line 1
     invoke-super {p0}, Landroid/app/Activity;->onResume()V
 
+    invoke-static {p0}, Lcom/colorplay/app/CompanionPairing;->refresh(Landroid/app/Activity;)V
+
+    invoke-static {p0}, Lcom/colorplay/app/BatteryExemption;->refresh(Landroid/app/Activity;)V
+
     .line 2
     .line 3
     .line 4
