@@ -500,7 +500,7 @@
     .line 25
     .line 26
     .line 27
-    const/16 p1, 0x34
+    const/16 p1, 0x2c
 
     .line 28
     .line 29
@@ -551,7 +551,7 @@
     move-result v1
 
     .line 54
-    const/16 v2, 0xe
+    const/16 v2, 0xa
 
     .line 55
     .line 56

@@ -253,14 +253,15 @@ public final class Dashboard {
         stageLabels = new TextView[STAGE_COUNT];
         for (int i = 0; i < STAGE_COUNT; i++) {
             LinearLayout col = new LinearLayout(ctx);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+            col.setOrientation(LinearLayout.HORIZONTAL);
+            col.setGravity(android.view.Gravity.CENTER);
 
             View dot = new View(ctx);
-            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(10), dp(10));
+            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+            dotLp.rightMargin = dp(4);
             GradientDrawable dotBg = new GradientDrawable();
             dotBg.setColor(cMuted());
-            dotBg.setCornerRadius(dp(5));
+            dotBg.setCornerRadius(dp(3));
             dot.setBackground(dotBg);
             dot.setLayoutParams(dotLp);
             stageDots[i] = dot;
@@ -270,7 +271,8 @@ public final class Dashboard {
             label.setText(STAGE_NAMES[i]);
             label.setTextSize(10f);
             label.setTextColor(cMuted());
-            label.setPadding(0, dp(5), 0, 0);
+            /* 去掉字体自带上下留白，保证圆点与文字在同一条垂直中线上 */
+            label.setIncludeFontPadding(false);
             stageLabels[i] = label;
 
             col.addView(dot);

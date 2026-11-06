@@ -49,7 +49,40 @@ public final class CompanionPairing {
     }
 
     private static String stateFor(Context c) {
-        return currentAddr(c).isEmpty() ? "选择设备 ›" : "已选择 ›";
+        String addr = currentAddr(c);
+        if (addr.isEmpty()) {
+            return "选择设备 ›";
+        }
+        return resolveName(c, addr) + " ›";
+    }
+
+    /** 优先显示车机蓝牙名称（需 BLUETOOTH_CONNECT），拿不到就显示地址后 8 位。 */
+    private static String resolveName(Context c, String addr) {
+        try {
+            android.bluetooth.BluetoothManager bm = (android.bluetooth.BluetoothManager)
+                    c.getSystemService(Context.BLUETOOTH_SERVICE);
+            android.bluetooth.BluetoothAdapter ad = bm == null ? null : bm.getAdapter();
+            if (ad != null && android.bluetooth.BluetoothAdapter.checkBluetoothAddress(addr)) {
+                String n = ad.getRemoteDevice(addr).getName();
+                if (n != null && !n.trim().isEmpty()) {
+                    return truncate(n.trim(), 10);
+                }
+            }
+        } catch (Throwable t) {
+            // 无蓝牙权限 / 设备不存在，回退到地址
+        }
+        return shortAddr(addr);
+    }
+
+    private static String truncate(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
+    private static String shortAddr(String addr) {
+        if (addr == null) {
+            return "";
+        }
+        return addr.length() > 8 ? "…" + addr.substring(addr.length() - 8) : addr;
     }
 
     /** 与开关同风格的设置行：未选时提示「选择设备 ›」，已选时显示「已选择 ›」。 */

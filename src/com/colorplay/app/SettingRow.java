@@ -41,9 +41,9 @@ public final class SettingRow {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setSingleLine(true);
         int padH = Math.round(14 * d);
-        int padV = Math.round(12 * d);
+        int padV = Math.round(8 * d);
         row.setPadding(padH, padV, padH, padV);
-        int h = Math.round(52 * d);
+        int h = Math.round(44 * d);
         row.setMinHeight(h);
         row.setMinimumHeight(h);
 
