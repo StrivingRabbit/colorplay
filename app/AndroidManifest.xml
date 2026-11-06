@@ -29,7 +29,7 @@
         <activity android:exported="false" android:name=".LogActivity"/>
         <service android:exported="false" android:foregroundServiceType="connectedDevice" android:name=".WirelessCarPlayService"/>
         <service android:exported="false" android:foregroundServiceType="connectedDevice" android:name=".PairingPreparationService"/>
-        <receiver android:exported="true" android:name=".AutoConnectReceiver">
+        <receiver android:exported="false" android:name=".AutoConnectReceiver">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED"/>
