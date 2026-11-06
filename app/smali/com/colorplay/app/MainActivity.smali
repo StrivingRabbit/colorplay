@@ -13463,7 +13463,7 @@
 
     move-result v0
 
-    const-string v1, "\u6253\u5f00\u8f6f\u4ef6\u81ea\u52a8\u8fde\u63a5"
+    const-string v1, "\u6253\u5f00 App \u81ea\u52a8\u8fde\u63a5"
 
     invoke-static {p0, v1, v0}, Lcom/colorplay/app/l0;->E(Landroid/content/Context;Ljava/lang/String;Z)Landroid/widget/CompoundButton;
 
@@ -13484,10 +13484,6 @@
     iget-object v2, p0, Lcom/colorplay/app/MainActivity;->y:Landroid/widget/LinearLayout;
 
     invoke-virtual {v2, v0}, Landroid/view/ViewGroup;->addView(Landroid/view/View;)V
-
-    invoke-static {p0, v2}, Lcom/colorplay/app/CompanionPairing;->addButton(Landroid/app/Activity;Landroid/view/ViewGroup;)V
-
-    invoke-static {p0, v2}, Lcom/colorplay/app/BatteryExemption;->addButton(Landroid/app/Activity;Landroid/view/ViewGroup;)V
 
     return-void
 .end method
@@ -14873,6 +14869,15 @@
     .line 539
     invoke-static {v11, v2}, Lcom/colorplay/app/l0;->i(Landroid/widget/Button;Z)V
 
+    # 「打开 App 自动连接」放在首页两个连接按钮之后（v5 是「车机与连接方式」卡片）
+    iput-object v5, v0, Lcom/colorplay/app/MainActivity;->y:Landroid/widget/LinearLayout;
+
+    invoke-direct {v0}, Lcom/colorplay/app/MainActivity;->setupAutoConnectSwitch()V
+
+    const/4 v11, 0x0
+
+    iput-object v11, v0, Lcom/colorplay/app/MainActivity;->y:Landroid/widget/LinearLayout;
+
     .line 540
     .line 541
     .line 542
@@ -15146,7 +15151,7 @@
 
     .line 699
     .line 700
-    const-string v7, "\u8f66\u673a\u4e0e\u753b\u9762"
+    const-string v7, "\u8f66\u673a\u4e0e\u8fde\u63a5"
 
     .line 701
     .line 702
@@ -15338,7 +15343,33 @@
     .line 798
     .line 799
     .line 800
-    invoke-direct {v0}, Lcom/colorplay/app/MainActivity;->setupAutoConnectSwitch()V
+    # 「打开 App 自动连接」已移到首页；配对车机与后台自动连接留在工具页
+    iget-object v2, v0, Lcom/colorplay/app/MainActivity;->y:Landroid/widget/LinearLayout;
+
+    invoke-static {v0, v2}, Lcom/colorplay/app/CompanionPairing;->addButton(Landroid/app/Activity;Landroid/view/ViewGroup;)V
+
+    invoke-static {v0, v2}, Lcom/colorplay/app/BatteryExemption;->addButton(Landroid/app/Activity;Landroid/view/ViewGroup;)V
+
+    # 画面与外观单独成卡
+    iget-object v2, v0, Lcom/colorplay/app/MainActivity;->y:Landroid/widget/LinearLayout;
+
+    invoke-virtual {v2}, Landroid/view/View;->getParent()Landroid/view/ViewParent;
+
+    move-result-object v2
+
+    check-cast v2, Landroid/widget/LinearLayout;
+
+    invoke-static {v2}, Lcom/colorplay/app/l0;->j(Landroid/widget/LinearLayout;)Landroid/widget/LinearLayout;
+
+    move-result-object v2
+
+    iput-object v2, v0, Lcom/colorplay/app/MainActivity;->y:Landroid/widget/LinearLayout;
+
+    const-string v5, "\u753b\u9762\u4e0e\u5916\u89c2"
+
+    const-string v7, "car"
+
+    invoke-static {v2, v5, v7}, Lcom/colorplay/app/l0;->m(Landroid/widget/LinearLayout;Ljava/lang/String;Ljava/lang/String;)Landroid/widget/TextView;
 
     .line 805
     .line 806
