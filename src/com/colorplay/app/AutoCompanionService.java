@@ -26,6 +26,10 @@ public class AutoCompanionService extends CompanionDeviceService {
     private static final String EXTRA_BT_ADDR = "selectedBtAddress";
     private static final String SERVICE_CLASS = "com.colorplay.app.WirelessCarPlayService";
 
+    /** 触发连接的时间戳节流，防止蓝牙抖动在会话建立前重复触发连接请求。 */
+    private static volatile long sLastTrigger = 0L;
+    private static final long THROTTLE_MS = 15000L;
+
     @Override
     public void onDeviceAppeared(AssociationInfo associationInfo) {
         if (associationInfo == null) {
@@ -77,6 +81,15 @@ public class AutoCompanionService extends CompanionDeviceService {
         if (!prefs.getBoolean(KEY_AUTO, false)) {
             return;
         }
+
+        // 15 秒节流：同一设备在短时间内出现→消失→出现（蓝牙抖动）时，
+        // 避免在会话建立前重复发起连接请求。服务端 onStartCommand 已有
+        // "会话运行中则跳过"的去重保护，这里再挡一层抖动。
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - sLastTrigger < THROTTLE_MS) {
+            return;
+        }
+        sLastTrigger = now;
 
         // 服务端 WirelessCarPlayService.onStartCommand 自带"会话运行中则跳过"保护，
         // 这里无需再判重，直接以字符串方式构造 Intent 触发（避免补丁 dex 直接引用主 dex 类）。
