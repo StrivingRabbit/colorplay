@@ -1,3 +1,28 @@
+# ColorPlay 1.0.3 更新日志
+
+版本：1.0.3（versionCode 10003）
+基线：0.8.87-51fix
+更新日期：2026-11-06
+
+---
+
+## 新增：上车自连自启动
+
+**背景**：迁移自 CarDroid（另一套 CarPlay 发送端）此前已验证的「上车自连自启动」能力——手机开机或上车（蓝牙连上车机）后，无需打开 App 即自动发起 CarPlay 连接。
+
+**实现**：新增 `AutoConnectReceiver`（BroadcastReceiver），监听两个系统广播：
+
+| 触发源 | 行为 |
+|---|---|
+| `BOOT_COMPLETED`（开机） | 直接用上次保存的车机地址发起连接 |
+| `ACL_CONNECTED`（蓝牙 ACL 连接，即上车） | 取本次蓝牙设备的地址，与保存的车机地址比对，匹配才发起 |
+
+收到广播后的决策链（全部满足才连接）：地址非空 → 蓝牙地址格式合法 → 自动连接开关已开（`wireless-ui`/`auto_connect`）→ 当前未在会话（`L1()` 为假）→ 以 `WIRELESS_START` + `selectedBtAddress` 启动 `WirelessCarPlayService` 前台服务。
+
+> 复用 ColorPlay 既有的 `WIRELESS_START` 连接入口，不重复造连接逻辑；地址持久化在 `wireless-ui`/`selected_address`（即界面上选中的车机）。`startForegroundService` 若因 Android 后台启动限制被系统拒绝会静默失败，不打扰用户。
+
+---
+
 # ColorPlay 1.0.2 更新日志
 
 版本：1.0.2（versionCode 10002）

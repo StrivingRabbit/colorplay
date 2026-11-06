@@ -1,0 +1,169 @@
+.class public Lcom/colorplay/app/AutoConnectReceiver;
+.super Landroid/content/BroadcastReceiver;
+.source "AutoConnectReceiver"
+
+
+# direct methods
+.method public constructor <init>()V
+    .locals 0
+
+    invoke-direct {p0}, Landroid/content/BroadcastReceiver;-><init>()V
+
+    return-void
+.end method
+
+
+# virtual methods
+.method public onReceive(Landroid/content/Context;Landroid/content/Intent;)V
+    .locals 8
+
+    # p0 = this, p1 = context, p2 = intent
+    # v0 = action, v1 = saved address, v2 = device address, v3 = auto flag
+
+    .line 1
+    invoke-virtual {p2}, Landroid/content/Intent;->getAction()Ljava/lang/String;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_return
+
+    .line 2
+    # 读取已保存的选中车机地址（持久化，不依赖 MainActivity 内存态）
+    const-string v1, "wireless-ui"
+
+    const/4 v2, 0x0
+
+    invoke-virtual {p1, v1, v2}, Landroid/content/Context;->getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;
+
+    move-result-object v1
+
+    const-string v3, "selected_address"
+
+    const/4 v4, 0x0
+
+    invoke-interface {v1, v3, v4}, Landroid/content/SharedPreferences;->getString(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+
+    move-result-object v1
+
+    .line 3
+    # 分支 1：开机自启动 -> 直接用保存的地址
+    const-string v3, "android.intent.action.BOOT_COMPLETED"
+
+    invoke-virtual {v3, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_acl
+
+    move-object v2, v1
+
+    goto :goto_have_addr
+
+    .line 4
+    # 分支 2：蓝牙 ACL 连接（上车）-> 匹配设备地址
+    :cond_acl
+    const-string v3, "android.bluetooth.device.action.ACL_CONNECTED"
+
+    invoke-virtual {v3, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_return
+
+    const-string v3, "android.bluetooth.device.extra.DEVICE"
+
+    invoke-virtual {p2, v3}, Landroid/content/Intent;->getParcelableExtra(Ljava/lang/String;)Ljava/lang/Object;
+
+    move-result-object v3
+
+    if-eqz v3, :cond_return
+
+    check-cast v3, Landroid/bluetooth/BluetoothDevice;
+
+    invoke-virtual {v3}, Landroid/bluetooth/BluetoothDevice;->getAddress()Ljava/lang/String;
+
+    move-result-object v2
+
+    if-eqz v1, :cond_return
+
+    invoke-virtual {v1, v2}, Ljava/lang/String;->equalsIgnoreCase(Ljava/lang/String;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_return
+
+    .line 5
+    :goto_have_addr
+    # 有目标地址：校验地址格式
+    if-eqz v2, :cond_return
+
+    invoke-static {v2}, Landroid/bluetooth/BluetoothAdapter;->checkBluetoothAddress(Ljava/lang/String;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_return
+
+    .line 6
+    # 检查自动连接开关
+    const-string v3, "wireless-ui"
+
+    const/4 v4, 0x0
+
+    invoke-virtual {p1, v3, v4}, Landroid/content/Context;->getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;
+
+    move-result-object v3
+
+    const-string v4, "auto_connect"
+
+    const/4 v5, 0x0
+
+    invoke-interface {v3, v4, v5}, Landroid/content/SharedPreferences;->getBoolean(Ljava/lang/String;Z)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_return
+
+    .line 7
+    # 已连接则跳过
+    invoke-static {}, Lcom/colorplay/app/WirelessCarPlayService;->L1()Z
+
+    move-result v3
+
+    if-nez v3, :cond_return
+
+    .line 8
+    # 触发连接：WIRELESS_START + selectedBtAddress
+    new-instance v3, Landroid/content/Intent;
+
+    const-class v4, Lcom/colorplay/app/WirelessCarPlayService;
+
+    invoke-direct {v3, p1, v4}, Landroid/content/Intent;-><init>(Landroid/content/Context;Ljava/lang/Class;)V
+
+    const-string v4, "com.colorplay.app.WIRELESS_START"
+
+    invoke-virtual {v3, v4}, Landroid/content/Intent;->setAction(Ljava/lang/String;)Landroid/content/Intent;
+
+    move-result-object v3
+
+    const-string v4, "selectedBtAddress"
+
+    invoke-virtual {v3, v4, v2}, Landroid/content/Intent;->putExtra(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;
+
+    move-result-object v3
+
+    .line 9
+    # startForegroundService 可能因后台启动限制抛异常，静默吞掉
+    :try_start_0
+    invoke-virtual {p1, v3}, Landroid/content/Context;->startForegroundService(Landroid/content/Intent;)Landroid/content/ComponentName;
+    :try_end_0
+    .catch Ljava/lang/RuntimeException; {:try_start_0 .. :try_end_0} :catch_0
+
+    goto :cond_return
+
+    :catch_0
+    move-exception v3
+
+    .line 10
+    :cond_return
+    return-void
+.end method
