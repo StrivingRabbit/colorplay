@@ -13485,6 +13485,8 @@
 
     invoke-virtual {v2, v0}, Landroid/view/ViewGroup;->addView(Landroid/view/View;)V
 
+    invoke-static {p0, v2}, Lcom/colorplay/app/CompanionPairing;->addButton(Landroid/app/Activity;Landroid/view/ViewGroup;)V
+
     invoke-static {p0, v2}, Lcom/colorplay/app/BatteryExemption;->addButton(Landroid/app/Activity;Landroid/view/ViewGroup;)V
 
     return-void
@@ -13697,6 +13699,8 @@
 
     .line 1
     invoke-super {p0, p1, p2, p3}, Landroid/app/Activity;->onActivityResult(IILandroid/content/Intent;)V
+
+    invoke-static {p0, p1, p2, p3}, Lcom/colorplay/app/CompanionPairing;->onActivityResult(Landroid/app/Activity;IILandroid/content/Intent;)V
 
     .line 2
     .line 3

@@ -1,0 +1,133 @@
+package com.colorplay.app;
+
+import android.app.Activity;
+import android.companion.AssociationRequest;
+import android.companion.BluetoothDeviceFilter;
+import android.companion.CompanionDeviceManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentSender;
+import android.content.SharedPreferences;
+import android.util.Log;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
+import android.widget.Toast;
+
+/**
+ * ColorPlay 配对车机入口（系统设备选择器）。
+ *
+ * 点击后调 CompanionDeviceManager.associate 弹出系统「选择设备」界面；用户在
+ * onActivityResult 里选中设备后，把该设备地址写入 wireless-ui/selected_address，
+ * 作为自动连接的目标车机。这样即使 Android 16+ 不再回调 onDeviceAppeared，
+ * 选择结果依然能用于 ACL_CONNECTED 匹配。
+ */
+public final class CompanionPairing {
+
+    private static final String TAG = "CompanionPairing";
+    private static final int REQUEST_COMPANION = 0x5a17;
+    private static final String PREFS = "wireless-ui";
+    private static final String KEY_ADDR = "selected_address";
+    private static final String TITLE = "配对车机";
+
+    private CompanionPairing() {
+    }
+
+    private static String currentAddr(Context c) {
+        try {
+            String a = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_ADDR, null);
+            return a == null ? "" : a;
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    /** 与开关同风格的设置行：未选时提示「选择设备 ›」，已选时显示「已选择 ›」。 */
+    public static void addButton(final Activity activity, ViewGroup parent) {
+        if (activity == null || parent == null) {
+            return;
+        }
+        try {
+            boolean has = !currentAddr(activity).isEmpty();
+            TextView row = SettingRow.create(activity, TITLE,
+                    has ? "已选择 ›" : "选择设备 ›", !has,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            pair(activity);
+                        }
+                    });
+            if (row != null) {
+                parent.addView(row);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "addButton failed", e);
+        }
+    }
+
+    /** 弹系统「选择设备」界面。 */
+    public static void pair(final Activity activity) {
+        if (activity == null) {
+            return;
+        }
+        try {
+            CompanionDeviceManager cdm =
+                    activity.getSystemService(CompanionDeviceManager.class);
+            if (cdm == null) {
+                Log.w(TAG, "CompanionDeviceManager unavailable");
+                Toast.makeText(activity, "当前系统不支持配对", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            AssociationRequest request = new AssociationRequest.Builder()
+                    .addDeviceFilter(new BluetoothDeviceFilter.Builder().build())
+                    .build();
+            cdm.associate(request, new CompanionDeviceManager.Callback() {
+                @Override
+                public void onDeviceFound(IntentSender chooserLauncher) {
+                    try {
+                        activity.startIntentSenderForResult(
+                                chooserLauncher, REQUEST_COMPANION, null, 0, 0, 0);
+                    } catch (Exception e) {
+                        Log.w(TAG, "startIntentSender failed", e);
+                    }
+                }
+
+                @Override
+                public void onFailure(CharSequence error) {
+                    Log.w(TAG, "associate failed: " + error);
+                    Toast.makeText(activity, "未找到可配对设备", Toast.LENGTH_SHORT).show();
+                }
+            }, null);
+        } catch (Exception e) {
+            Log.w(TAG, "pair failed", e);
+            Toast.makeText(activity, "配对不可用，请确认系统支持配套设备",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** 由 MainActivity.onActivityResult 转交：配对成功则记为目标车机。 */
+    public static void onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
+        if (activity == null || requestCode != REQUEST_COMPANION
+                || resultCode != Activity.RESULT_OK || data == null) {
+            return;
+        }
+        try {
+            Object o = data.getParcelableExtra(CompanionDeviceManager.EXTRA_DEVICE);
+            if (!(o instanceof android.bluetooth.BluetoothDevice)) {
+                Log.w(TAG, "no EXTRA_DEVICE");
+                return;
+            }
+            String addr = ((android.bluetooth.BluetoothDevice) o).getAddress();
+            if (addr == null || addr.isEmpty()) {
+                return;
+            }
+            SharedPreferences p = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            p.edit().putString(KEY_ADDR, addr).apply();
+            Toast.makeText(activity, "已记录车机：" + addr, Toast.LENGTH_SHORT).show();
+            Log.i(TAG, "pairing saved addr=" + addr);
+        } catch (Throwable t) {
+            Log.w(TAG, "onActivityResult failed", t);
+        }
+    }
+}

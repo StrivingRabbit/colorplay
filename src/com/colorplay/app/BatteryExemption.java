@@ -3,37 +3,29 @@ package com.colorplay.app;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
-import android.content.res.Configuration;
-import android.graphics.drawable.GradientDrawable;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.PowerManager;
 import android.provider.Settings;
-import android.text.SpannableString;
-import android.text.Spanned;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.RelativeSizeSpan;
 import android.util.Log;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
 /**
  * ColorPlay 后台自动连接引导（关闭电池优化）。
  *
- * 背景：Android 12+ 禁止应用在后台启动前台服务，ACL_CONNECTED 广播不在豁免清单里，
- * 导致「上车蓝牙连上后自动连接」被静默拦截。官方豁免清单中明确包含
- * "用户为本应用关闭电池优化"，因此这里引导用户一次性关闭电池优化。
- *
- * UI：做成与「自动连接/深色模式」开关同风格的设置行（左侧标题 + 右侧状态），
- * 不再使用占满整行的大按钮。
+ * Android 12+ 禁止应用在后台启动前台服务，ACL_CONNECTED 不在豁免清单里；
+ * 官方豁免清单包含「用户为本应用关闭电池优化」，因此这里引导用户关闭。
  */
 public final class BatteryExemption {
 
     private static final String TAG = "BatteryExemption";
     private static final String TITLE = "后台自动连接";
+    private static final String PREFS = "wireless-ui";
+    private static final String KEY_LAST_TOAST = "battery_toast_at";
+    private static final long TOAST_INTERVAL_MS = 10 * 60 * 1000L; // 10 分钟内只提示一次
 
     private BatteryExemption() {
     }
@@ -72,79 +64,48 @@ public final class BatteryExemption {
         }
     }
 
-    /** 在工具页加一行引导；与开关同风格，不再独占一行大按钮。 */
+    /** 与开关同风格的设置行；已允许后点击只在间隔期外提示一次。 */
     public static void addButton(final Activity activity, ViewGroup parent) {
         if (activity == null || parent == null) {
             return;
         }
         try {
-            float d = activity.getResources().getDisplayMetrics().density;
-            boolean dark = isDark(activity);
-
-            final TextView row = new TextView(activity);
-            row.setText(buildText(activity, isIgnoring(activity)));
-            row.setTextSize(15f);
-            row.setTextColor(dark ? 0xFFE6EDF3 : 0xFF10233F);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setSingleLine(true);
-            int padH = Math.round(14 * d);
-            int padV = Math.round(12 * d);
-            row.setPadding(padH, padV, padH, padV);
-            int h = Math.round(52 * d);
-            row.setMinHeight(h);
-            row.setMinimumHeight(h);
-
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(dark ? 0xFF1E2633 : 0xFFF6F8FC);
-            bg.setCornerRadius(16 * d);
-            bg.setStroke(Math.round(1 * d), dark ? 0xFF2A3444 : 0xFFE6EDF5);
-            row.setBackground(bg);
-
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = Math.round(10 * d);
-            row.setLayoutParams(lp);
-
-            row.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (isIgnoring(activity)) {
-                        Toast.makeText(activity, "已允许后台自动连接",
-                                Toast.LENGTH_SHORT).show();
-                    } else {
-                        request(activity);
-                    }
-                    row.setText(buildText(activity, isIgnoring(activity)));
-                }
-            });
-            parent.addView(row);
+            final boolean allowed = isIgnoring(activity);
+            TextView row = SettingRow.create(activity, TITLE,
+                    allowed ? "已允许" : "去设置 ›", !allowed,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            if (isIgnoring(activity)) {
+                                maybeToast(activity);
+                                SettingRow.update((TextView) v, activity, TITLE, "已允许", false);
+                            } else {
+                                request(activity);
+                            }
+                        }
+                    });
+            if (row != null) {
+                parent.addView(row);
+            }
         } catch (RuntimeException e) {
             Log.w(TAG, "addButton failed", e);
         }
     }
 
-    /** 左侧标题 + 右侧状态；状态用略小一号的彩色字，避免又变成一个大按钮。 */
-    private static CharSequence buildText(Context ctx, boolean allowed) {
-        boolean dark = isDark(ctx);
-        String state = allowed ? "    已允许" : "    去设置 ›";
-        SpannableString ss = new SpannableString(TITLE + state);
-        int start = TITLE.length();
-        ss.setSpan(new RelativeSizeSpan(0.86f), start, ss.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        ss.setSpan(new ForegroundColorSpan(allowed
-                ? (dark ? 0xFF7A8AA3 : 0xFF8A97A8)
-                : (dark ? 0xFF9DBEFF : 0xFF2F6BFF)), start, ss.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        return ss;
-    }
-
-    private static boolean isDark(Context ctx) {
+    /** 已允许状态下点击的轻提示：10 分钟内只弹一次，避免每次点击都打扰。 */
+    private static void maybeToast(Activity a) {
+        long now = System.currentTimeMillis();
         try {
-            return (ctx.getResources().getConfiguration().uiMode
-                    & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            SharedPreferences p = a.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            long last = p.getLong(KEY_LAST_TOAST, 0L);
+            // 间隔内（且时间未回拨）不重复提示
+            if (last > 0 && now >= last && now - last < TOAST_INTERVAL_MS) {
+                return;
+            }
+            p.edit().putLong(KEY_LAST_TOAST, now).apply();
         } catch (RuntimeException e) {
-            return false;
+            Log.w(TAG, "maybeToast prefs failed", e);
         }
+        Toast.makeText(a, "已允许后台自动连接", Toast.LENGTH_SHORT).show();
     }
 }
