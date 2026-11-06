@@ -1679,22 +1679,30 @@ public final class Dashboard {
                     eff = luma(c);
                 }
             } else if (bg != null) {
-                GradientDrawable src = extractGradient(bg);
-                if (src != null) {
-                    int c = readGradientColor(src);
-                    if (c == 0) {
-                        /* 微光卡片是渐变填充，取不到单色，用创建时记下的底色兜底 */
-                        Integer f = sCardFills.get(src);
-                        if (f != null) {
-                            c = f.intValue();
+                /* 多态背景（StateListDrawable，按钮的禁用/启用两态）必须先按状态分别转深色。
+                   原来把它拆出单个 GradientDrawable 再 rebuild 成单色 setBackground，
+                   会让两态背景塌成一模一样——只剩文字颜色区分，暗色下几乎分不出按钮可不可用。 */
+                android.graphics.drawable.StateListDrawable sl = findStateList(bg);
+                if (sl != null && restyleStateList(sl)) {
+                    eff = luma(COLOR_PANEL);
+                } else {
+                    GradientDrawable src = extractGradient(bg);
+                    if (src != null) {
+                        int c = readGradientColor(src);
+                        if (c == 0) {
+                            /* 微光卡片是渐变填充，取不到单色，用创建时记下的底色兜底 */
+                            Integer f = sCardFills.get(src);
+                            if (f != null) {
+                                c = f.intValue();
+                            }
                         }
-                    }
-                    if (isLight(c)) {
-                        GradientDrawable nd = rebuild(src, c);
-                        v.setBackground(nd);
-                        eff = luma(darken(c));
-                    } else if (c != 0) {
-                        eff = luma(c);
+                        if (isLight(c)) {
+                            GradientDrawable nd = rebuild(src, c);
+                            v.setBackground(nd);
+                            eff = luma(darken(c));
+                        } else if (c != 0) {
+                            eff = luma(c);
+                        }
                     }
                 }
             }
@@ -1769,6 +1777,127 @@ public final class Dashboard {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    /** 从包装 drawable 里找出 StateListDrawable（按钮的多态背景） */
+    private static android.graphics.drawable.StateListDrawable findStateList(Drawable d) {
+        if (d == null) {
+            return null;
+        }
+        if (d instanceof android.graphics.drawable.StateListDrawable) {
+            return (android.graphics.drawable.StateListDrawable) d;
+        }
+        try {
+            if (d instanceof android.graphics.drawable.RippleDrawable) {
+                return findStateList(((android.graphics.drawable.RippleDrawable) d).getDrawable(0));
+            }
+            if (d instanceof android.graphics.drawable.InsetDrawable) {
+                return findStateList(((android.graphics.drawable.InsetDrawable) d).getDrawable());
+            }
+            if (d instanceof android.graphics.drawable.LayerDrawable) {
+                android.graphics.drawable.LayerDrawable ld = (android.graphics.drawable.LayerDrawable) d;
+                for (int i = 0; i < ld.getNumberOfLayers(); i++) {
+                    android.graphics.drawable.StateListDrawable s = findStateList(ld.getDrawable(i));
+                    if (s != null) {
+                        return s;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * 多态背景按状态分别转深色：禁用态沉到比卡片更暗、启用态保留原色相并留出明显亮度差。
+     * 两个状态各自保留自己的 drawable，不新建单色背景——否则禁用/启用就分不出来了。
+     *
+     * @return true 表示已按状态处理完，调用方不要再走「rebuild 成单色」的老路径
+     */
+    private static boolean restyleStateList(android.graphics.drawable.StateListDrawable sl) {
+        if (sl == null) {
+            return false;
+        }
+        try {
+            int n = sl.getStateCount();
+            if (n < 2) {
+                return false;   /* 单态没有「两态要区分」的问题，交回原逻辑 */
+            }
+            /* StateListDrawable 没有公开接口读每个 state 的 stateSet：
+               先尝试反射隐藏的 getStateDrawableIndex（精确），拿不到就按 App 自己
+               构造按钮背景的固定顺序兜底——l0.i 永远是「先 addState(禁用) 再 addState(默认)」。 */
+            int disabledIdx = stateIndex(sl, new int[]{-android.R.attr.state_enabled});
+            int enabledIdx = stateIndex(sl, new int[0]);
+            if (disabledIdx < 0) {
+                disabledIdx = 0;
+            }
+            if (enabledIdx < 0) {
+                enabledIdx = 1;
+            }
+            if (disabledIdx == enabledIdx || disabledIdx >= n || enabledIdx >= n) {
+                return false;   /* 分不清两态时保守放弃，避免误改 */
+            }
+            boolean touched = false;
+
+            GradientDrawable dis = extractGradient(sl.getStateDrawable(disabledIdx));
+            if (dis != null) {
+                int c = colorOf(dis);
+                if (c != 0 && isLight(c)) {
+                    /* 禁用：比卡片再暗一档，只留极淡描边，读起来就是「按不动」 */
+                    dis.setColor(0xFF171C23);
+                    dis.setStroke(2, 0xFF252B34);
+                    touched = true;
+                }
+            }
+
+            GradientDrawable en = extractGradient(sl.getStateDrawable(enabledIdx));
+            if (en != null) {
+                int c = colorOf(en);
+                if (c != 0 && isLight(c)) {
+                    float[] hsv = new float[3];
+                    Color.colorToHSV(c, hsv);
+                    if (hsv[1] < 0.05f) {
+                        /* 原色接近中性白（次要按钮）：给一层深蓝灰，与禁用态拉开 */
+                        en.setColor(0xFF1E2733);
+                    } else {
+                        hsv[1] = Math.min(0.45f, Math.max(0.28f, hsv[1]));
+                        hsv[2] = 0.26f;
+                        en.setColor(Color.HSVToColor(hsv));
+                    }
+                    en.setStroke(2, 0xFF33415A);
+                    touched = true;
+                }
+            }
+            return touched;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /** 反射读 StateListDrawable 的 state 下标（隐藏 API）；不可用时返回 -1 */
+    private static int stateIndex(android.graphics.drawable.StateListDrawable sl, int[] stateSet) {
+        try {
+            java.lang.reflect.Method m = android.graphics.drawable.StateListDrawable.class
+                    .getMethod("getStateDrawableIndex", int[].class);
+            Object r = m.invoke(sl, new Object[]{stateSet});
+            if (r instanceof Integer) {
+                return ((Integer) r).intValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    /** 取 GradientDrawable 的填充色（含创建时记下的兜底色） */
+    private static int colorOf(GradientDrawable g) {
+        int c = readGradientColor(g);
+        if (c == 0) {
+            Integer f = sCardFills.get(g);
+            if (f != null) {
+                c = f.intValue();
+            }
+        }
+        return c;
     }
 
     /** 按原样式重建为深色版本：保留圆角、描边转深色，消除白边 */
