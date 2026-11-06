@@ -901,6 +901,28 @@ public final class Dashboard {
      * 定位方式是按文字找「原生 Car+」那个按钮，它的父线性布局就是 header 行，
      * 这样不依赖任何 id，也不受混淆影响。
      */
+    /** 标题 = 产品名 + 版本号（版本号用小一号的淡色字，带 beta 后缀） */
+    private static CharSequence buildTitle(Activity a, boolean dark) {
+        String ver = "";
+        try {
+            ver = String.valueOf(a.getPackageManager()
+                    .getPackageInfo(a.getPackageName(), 0).versionName);
+        } catch (Throwable ignored) {
+        }
+        if (ver == null || ver.isEmpty() || "null".equals(ver)) {
+            return "ColorPlay";
+        }
+        String full = "ColorPlay " + ver;
+        android.text.SpannableString ss = new android.text.SpannableString(full);
+        int start = "ColorPlay".length() + 1;
+        ss.setSpan(new android.text.style.RelativeSizeSpan(0.5f), start, full.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new android.text.style.ForegroundColorSpan(
+                dark ? 0xFF8B98A9 : 0xFF7C8CA3), start, full.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return ss;
+    }
+
     public static void styleHeader(Activity a, boolean dark) {
         try {
             ViewGroup root = (ViewGroup) a.findViewById(android.R.id.content);
@@ -924,8 +946,8 @@ public final class Dashboard {
                 TextView tv = (TextView) c;
                 String txt = String.valueOf(tv.getText());
                 if (txt.startsWith("ColorPlay")) {
-                    /* 标题：版本号在「关于」里已经有了，标题只留产品名，字号才敢放大 */
-                    tv.setText("ColorPlay");
+                    /* 标题：产品名 + 版本号（含 beta 后缀，便于区分测试包） */
+                    tv.setText(buildTitle(a, dark));
                     tv.setTextSize(22f);
                     tv.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
                     tv.setTextColor(dark ? 0xFFE6EDF3 : 0xFF10233F);
@@ -949,8 +971,7 @@ public final class Dashboard {
     }
 
     /** 页头里的按钮：淡色胶囊，去掉描边和投影，比正文按钮更轻 */
-    private static void styleHeaderChip(TextView tv, boolean dark, float d) {
-        try {
+    private static void styleHeaderChip(TextView tv, boolean dark, float d) {        try {
             GradientDrawable g = new GradientDrawable();
             g.setColor(dark ? 0xFF1E2633 : 0xFFEDF2FE);
             g.setCornerRadius(999f * d);

@@ -476,7 +476,7 @@
     .line 11
     .line 12
     .line 13
-    const/high16 p1, 0x41600000    # 14.0f
+    const/high16 p1, 0x41700000    # 15.0f
 
     .line 14
     .line 15
@@ -500,7 +500,7 @@
     .line 25
     .line 26
     .line 27
-    const/16 p1, 0x3c
+    const/16 p1, 0x34
 
     .line 28
     .line 29
