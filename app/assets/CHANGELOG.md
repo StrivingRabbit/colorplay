@@ -1,3 +1,30 @@
+# ColorPlay 1.0.3.beta2 更新日志
+
+版本：1.0.3.beta2（versionCode 10005）
+更新日期：2026-11-06
+
+> 修复 beta1 的自动连接方案在 Android 16+ 失效的问题。
+
+## 背景：beta1 的配套设备方案为何不工作
+
+- Android 16（API 36）起 `CompanionDeviceService.onDeviceAppeared()` 已废弃、不再回调，必须改用
+  `onDeviceEvent(DevicePresenceEvent)` + `startObservingDevicePresence(ObservingDevicePresenceRequest)`；
+  本机 SDK 最高 android-35，无法编译这些新类。
+- 另一条 `ACL_CONNECTED` 广播也因为 Android 12+ 的后台启动前台服务限制被拦截（不在豁免清单）。
+
+## 本版：关闭电池优化引导
+
+- 移除配套设备（CompanionDeviceManager）整套实现，避免残留无效入口。
+- 新增 `BatteryExemption`：在首页「车机与画面」的自动连接开关下方加一个按钮。
+  - 未关闭时显示「允许后台自动连接（点此设置）」，点击弹系统「允许后台运行」对话框。
+  - 已关闭时显示「后台自动连接：已允许」。
+- 关闭电池优化是 Android 官方豁免清单中的一条，之后 `ACL_CONNECTED` 触发的前台服务启动不再被拦截，
+  「上车自动连」即可生效（无需常驻通知、不额外耗电）。
+
+**使用**：首页点「允许后台自动连接」→ 系统弹窗选「允许」→ 之后上车（蓝牙连上车机）即自动连接。
+
+---
+
 # ColorPlay 1.0.3.beta1 更新日志
 
 版本：1.0.3.beta1（versionCode 10004）
