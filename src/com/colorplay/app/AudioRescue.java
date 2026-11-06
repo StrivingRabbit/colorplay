@@ -160,6 +160,11 @@ public final class AudioRescue {
                 return out;
             }
         }
+        /* NATIVE_AUDIO_PROGRESS 是 N 开头：音频通道可能已建立但音频声明静默失败（无数据流入），
+           这种场景没有 A 开头的失败标记，需要单独识别让停滞检测兜底 */
+        if (line.charAt(0) == 'N') {
+            onNativeProgress(line);
+        }
         String queued = pollOutbox();
         if (queued != null) {
             return queued;
@@ -244,6 +249,28 @@ public final class AudioRescue {
         }
 
         return null;
+    }
+
+    /**
+     * 处理 NATIVE_AUDIO_PROGRESS（N 开头）日志。
+     *
+     * <p>重连后偶发「音频声明静默失败」：CARPLAY_RESOURCE_STATE 里 audio_declared 一直是 false，
+     * 既没有 AUDIO_READY 也没有 claim_denied 之类的 A 开头失败标记，MEDIA 通道卡在
+     * WAIT_AFTER_VIDEO_10S 阶段、packets 一直为 0，最终全程无声。</p>
+     *
+     * <p>这类无声不会走 {@link #inspect(String)}（它只认 A 开头），所以看门狗完全无感知。
+     * 这里在 MEDIA 通道进入 WAIT_AFTER_VIDEO_10S（音频通道已建立、reader 已连接）时，
+     * 若还没收到过任何 AUDIO_READY/AUDIO_FLOW 心跳，就把 everBeat 置位并开始计时；
+     * 之后 {@link #checkStall()} 发现 20 秒仍无 AUDIO_FLOW，就会按 stall 触发重建。</p>
+     */
+    private static void onNativeProgress(String line) {
+        if (!line.startsWith("NATIVE_AUDIO_PROGRESS channel=MEDIA")) {
+            return;
+        }
+        if (line.contains("stage=WAIT_AFTER_VIDEO_10S") && !everBeat) {
+            everBeat = true;
+            lastBeatAt = SystemClock.elapsedRealtime();
+        }
     }
 
     private static String reasonOf(String line) {

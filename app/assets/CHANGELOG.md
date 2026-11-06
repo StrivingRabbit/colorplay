@@ -1,3 +1,26 @@
+# ColorPlay 1.0.3.beta9 更新日志
+
+版本：1.0.3.beta9（versionCode 10012）
+更新日期：2026-11-06
+
+## 修复重连后偶发无声
+
+**现象**：上车连上后放歌导航正常，但断线重连有时会直接无声（画面正常、连接不断）。
+
+**根因**（日志互证）：重连后音频声明（AUDIO_MAIN_MODES）偶发**静默失败**——`CARPLAY_RESOURCE_STATE`
+里 `audio_declared` 一直是 false，既没有 `AUDIO_READY` 也没有 `claim_denied` 之类的失败标记，
+MEDIA 通道卡在 `WAIT_AFTER_VIDEO_10S`、packets 一直为 0。原来的音频看门狗只认失败标记和
+`AUDIO_FLOW` 心跳，对这种"声明静默失败"完全无感知，于是无声持续到会话结束。
+
+**修复**：看门狗现在也监听 `NATIVE_AUDIO_PROGRESS channel=MEDIA`——一旦 MEDIA 通道进入
+`WAIT_AFTER_VIDEO_10S`（通道已建立、reader 已连接）却迟迟没有音频数据流入，就按"停滞"
+触发音频会话重建，重新走一遍音频声明，把无声救回来。
+
+> 注：本次日志未覆盖"导航不压低音乐卡顿"场景（全程 source_rate 都是 44100、无导航播报），
+> 该问题需真机复现后单独处理。
+
+---
+
 # ColorPlay 1.0.3.beta8 更新日志
 
 版本：1.0.3.beta8（versionCode 10011）
