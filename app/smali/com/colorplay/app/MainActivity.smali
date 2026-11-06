@@ -13485,6 +13485,8 @@
 
     invoke-virtual {v2, v0}, Landroid/view/ViewGroup;->addView(Landroid/view/View;)V
 
+    invoke-static {p0, v2}, Lcom/colorplay/app/CompanionPairing;->addPairButton(Landroid/app/Activity;Landroid/view/ViewGroup;)V
+
     return-void
 .end method
 

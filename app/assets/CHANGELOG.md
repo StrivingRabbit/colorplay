@@ -1,3 +1,24 @@
+# ColorPlay 1.0.3.beta1 更新日志
+
+版本：1.0.3.beta1（versionCode 10004）
+更新日期：2026-11-06
+
+> 本版为 beta 测试版，新增「配套设备」自动连接方案，用于修复 Android 12+ 上车自连被系统后台启动限制拦截的问题。
+
+## 新增：配套设备（Companion Device）自动连接
+
+**背景**：上一版 `AutoConnectReceiver` 监听 `ACL_CONNECTED` 广播触发上车自连，但 Android 12+ 对该广播触发的前台服务启动施加后台限制（`ACL_CONNECTED` 不在豁免清单内），导致上车自连在 Android 12+ 上静默失效。
+
+**方案**：改为 Android 官方「配套设备管理器（CompanionDeviceManager）」机制，与 CarDroid 同源：
+
+- 新增 `AutoCompanionService`（`CompanionDeviceService` 子类）：设备出现时回调 `onDeviceAppeared`，匹配保存的车机地址后复用 `WIRELESS_START` + `selectedBtAddress` 入口发起连接。
+- 新增 `CompanionPairing`：在工具页「自动连接」开关下方加「配对车机」按钮，点击弹出系统设备选择器完成配对。
+- 声明 `REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND` 等权限，使从 `onDeviceAppeared` 启动前台服务不受后台限制。
+
+**使用**：工具页点「配对车机」→ 系统弹窗选车机蓝牙 → 完成。此后车机蓝牙出现（上车）即自动连接；首次配对会自动把该设备记为车机。
+
+---
+
 # ColorPlay 1.0.3 更新日志
 
 版本：1.0.3（versionCode 10003）
