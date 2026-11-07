@@ -38,6 +38,11 @@
 .method public final run()V
     .locals 2
 
+    # ColorPlay: 音频线程（CarPlus-audio-send / CarPlus-audio-control）在这里统一提到
+    # 实时音频优先级。默认优先级下被系统抢占会产生几十毫秒到数秒的调度延迟，
+    # 48kHz PCM 一帧仅约 21ms，直接表现为车机音频卡顿。非音频线程不受影响。
+    invoke-static {}, Lcom/colorplay/app/AudioThreadPriority;->boostIfAudioThread()V
+
     .line 1
     iget v0, p0, Lcom/colorplay/app/core/q0;->a:I
 

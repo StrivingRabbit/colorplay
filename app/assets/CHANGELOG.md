@@ -1,3 +1,24 @@
+# ColorPlay 1.0.3.beta11 更新日志
+
+版本：1.0.3.beta11（versionCode 10014）
+更新日期：2026-11-07
+
+## 修复车机音频频繁卡顿
+
+**现象**：车机放音频时卡顿，卡得频繁，手机放着不动也会卡（与后台限制无关）。
+
+**根因**（日志实证）：音频发送窗口的调度延迟 `scheduler_late_max_us` 分布为
+P50≈8ms、P90≈22ms、P99≈57ms、**最高 2.6 秒**，而 48kHz PCM 一帧只有约 21ms 预算。
+进一步核查发现：**全 App 没有任何一处 `setThreadPriority` 调用**，音频发送线程
+`CarPlus-audio-send` 和音频控制线程 `CarPlus-audio-control` 都在用默认优先级（0），
+任何后台任务（GC、扫描、其它 app 启动）都能把它们挤掉，音频随之断一下。
+
+**修复**：新增 `AudioThreadPriority`，在 `q0.run()` 入口按线程名把音频线程提到
+`THREAD_PRIORITY_URGENT_AUDIO`(-19)。只对名字含 `audio` 的线程生效，
+协议线程（`CarPlus-CarPlay`）、心跳线程不受影响。
+
+---
+
 # ColorPlay 1.0.3.beta10 更新日志
 
 版本：1.0.3.beta10（versionCode 10013）
