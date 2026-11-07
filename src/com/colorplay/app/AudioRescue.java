@@ -62,6 +62,16 @@ public final class AudioRescue {
      */
     private static final long STALL_MS = 20000L;
 
+    /**
+     * 音频管线停滞判定阈值（毫秒）。
+     *
+     * <p>AUDIO_FLOW 里 {@code source_pcm_observed=true} 表示采集源本窗口有 PCM 产出、
+     * 但 {@code converted_frames=0} 表示重采样器却一帧都没转出来 —— 这是「音频在播、
+     * 管线却卡死」的无歧义信号（暂停时 source_pcm_observed 会是 false，不会误判）。
+     * 持续约 1 个窗口（5 秒）即判定停滞，触发重建，抢在 native 自愈（约 10 秒）之前。</p>
+     */
+    private static final long PIPELINE_STALL_MS = 5000L;
+
     /** 包数在该时长内有增长即视为「确实在出声」，用于提前结束重试链 */
     private static final long HEALTHY_WINDOW_MS = 15000L;
 
@@ -108,6 +118,10 @@ public final class AudioRescue {
     private static boolean stallReported;
     private static long stallSinceAt;
     private static int stallCount;
+
+    /* ---- 音频管线停滞（source_pcm_observed=true 但 converted_frames=0） ---- */
+    private static long pipelineStallAt;
+    private static boolean pipelineStallReported;
 
     /* ---- 状态位清理 ---- */
     private static boolean troubleSeen;
@@ -176,6 +190,14 @@ public final class AudioRescue {
                 schedule("stall");
             }
             return stall;
+        }
+        String ps = checkPipelineStall();
+        if (ps != null) {
+            /* 音频在播但重采样器卡死：重建音频会话把管线救回来 */
+            if (!pending) {
+                schedule("pipeline_stall");
+            }
+            return ps;
         }
         return null;
     }
@@ -298,6 +320,20 @@ public final class AudioRescue {
             stuckWindows = 0;
             lastPackets = -1L;
             lastAdvanceAt = 0L;
+        }
+        /* 音频管线停滞检测：采集源有 PCM（source_pcm_observed=true）但重采样器
+           一帧都没转出来（converted_frames=0），说明「在播却卡死」。这种情形下
+           静音帧仍在发包、sent_packets_total 会继续增长，单靠包数无法发现。 */
+        boolean pcmObserved = readBool(line, "source_pcm_observed=");
+        long converted = readLong(line, "converted_frames=");
+        if (pcmObserved && converted == 0L) {
+            if (pipelineStallAt == 0L) {
+                pipelineStallAt = now;
+            }
+        } else {
+            /* 音频在正常转换，或采集源本窗口确实没数据（暂停/采集停），都不算管线停滞 */
+            pipelineStallAt = 0L;
+            pipelineStallReported = false;
         }
         long packets = readLong(line, "sent_packets_total=");
         if (packets < 0L) {
@@ -426,7 +462,8 @@ public final class AudioRescue {
     private static boolean needsRebuild() {
         return "sender_unavailable".equals(pendingReason)
                 || "output_failure".equals(pendingReason)
-                || "stall".equals(pendingReason);
+                || "stall".equals(pendingReason)
+                || "pipeline_stall".equals(pendingReason);
     }
 
     /**
@@ -612,6 +649,22 @@ public final class AudioRescue {
                 + " note=audio-send-heartbeat-stopped";
     }
 
+    /* ============================ 音频管线停滞诊断 ============================ */
+
+    private static String checkPipelineStall() {
+        if (pipelineStallAt == 0L || pipelineStallReported) {
+            return null;
+        }
+        long now = SystemClock.elapsedRealtime();
+        long age = now - pipelineStallAt;
+        if (age < PIPELINE_STALL_MS) {
+            return null;
+        }
+        pipelineStallReported = true;
+        return "AUDIO_PIPELINE_STALL no_convert_ms=" + age
+                + " note=pcm-observed-but-resampler-output-zero";
+    }
+
     /* ============================ 工具 ============================ */
 
     private static boolean isRunning(Context c) {
@@ -647,6 +700,15 @@ public final class AudioRescue {
         return any ? v : -1L;
     }
 
+    /** 从 key= 后面读一个布尔值（true/false）；找不到或不是 true 返回 false */
+    private static boolean readBool(String s, String key) {
+        int i = s.indexOf(key);
+        if (i < 0) {
+            return false;
+        }
+        return s.startsWith("true", i + key.length());
+    }
+
     private static void pushOutbox(String s) {
         if (s == null || s.length() == 0) {
             return;
@@ -677,6 +739,8 @@ public final class AudioRescue {
         stallReported = false;
         stallSinceAt = 0L;
         stallCount = 0;
+        pipelineStallAt = 0L;
+        pipelineStallReported = false;
         troubleSeen = false;
         stateCleared = false;
         chains = 0;

@@ -1,3 +1,25 @@
+# ColorPlay 1.0.3.beta12 更新日志
+
+版本：1.0.3.beta12（versionCode 10015）
+更新日期：2026-11-07
+
+## 修复音频管线停滞导致的长时间无声
+
+**现象**：听音乐时会偶发"卡很久"（数秒到十几秒无声），之后自己恢复。
+
+**根因**（日志实证）：`AUDIO_FLOW` 里 `converted_frames=0` 有两种成因，其中
+`source_pcm_observed=true`（采集源明明有 PCM 进来）却 `converted_frames=0`
+（重采样器一帧都没转出来）是 Java 层音频管线"卡死"。此时静音帧仍在发包，
+`sent_packets_total` 会继续增长，之前看门狗单靠包数增长判断"健康"，对这种
+"在播却卡死"完全无感知，只能等 native 层约 10 秒后 `Native MEDIA INIT` 自愈。
+
+**修复**：看门狗 `onFlow` 增加解析 `converted_frames` 与 `source_pcm_observed`，
+检测到 `source_pcm_observed=true` 且 `converted_frames=0` 持续约 5 秒（约 1 个
+窗口）即触发音频会话重建（`z9`），把"卡很久"抢在 native 自愈之前救回来。
+暂停时 `source_pcm_observed=false`，不会被误判。
+
+---
+
 # ColorPlay 1.0.3.beta11 更新日志
 
 版本：1.0.3.beta11（versionCode 10014）
