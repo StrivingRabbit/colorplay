@@ -123,6 +123,9 @@ public final class AudioRescue {
     private static long pipelineStallAt;
     private static boolean pipelineStallReported;
 
+    /* ---- 音频线程优先级诊断（只写一次） ---- */
+    private static boolean priorityLogged;
+
     /* ---- 状态位清理 ---- */
     private static boolean troubleSeen;
     private static boolean stateCleared;
@@ -320,6 +323,16 @@ public final class AudioRescue {
             stuckWindows = 0;
             lastPackets = -1L;
             lastAdvanceAt = 0L;
+        }
+        /* 音频线程优先级诊断：只写一次，便于确认提权是否真的生效
+           （普通应用线程没有 CAP_SYS_NICE，-19 很可能被系统钳制回 0） */
+        if (!priorityLogged) {
+            priorityLogged = true;
+            int p = AudioThreadPriority.achievedPriority();
+            if (p != Integer.MIN_VALUE) {
+                pushOutbox("AUDIO_THREAD_PRIORITY achieved=" + p
+                        + " note=audio-send-thread-nice (0=未生效)");
+            }
         }
         /* 音频管线停滞检测：采集源有 PCM（source_pcm_observed=true）但重采样器
            一帧都没转出来（converted_frames=0），说明「在播却卡死」。这种情形下
@@ -741,6 +754,7 @@ public final class AudioRescue {
         stallCount = 0;
         pipelineStallAt = 0L;
         pipelineStallReported = false;
+        priorityLogged = false;
         troubleSeen = false;
         stateCleared = false;
         chains = 0;
