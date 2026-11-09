@@ -16601,6 +16601,12 @@
 
     move-result-object v13
 
+    # HidDiag probe: v14 is scratch here and restored by the next const-string.
+    # iget-object/invoke-static use 4-bit register fields, so regs must stay <= v15.
+    iget-object v14, v1, Lcom/colorplay/app/core/i0;->n:Lcom/colorplay/app/core/i0$n;
+
+    invoke-static {v14, v13}, Lcom/colorplay/app/HidDiag;->seen(Ljava/lang/Object;Ljava/lang/Object;)V
+
     const-string v14, "/command"
 
     invoke-virtual {v13, v14}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z
@@ -16627,6 +16633,11 @@
     invoke-static {v13}, Lcom/colorplay/app/core/i0;->g1(Ljava/lang/Object;)Ljava/util/Map;
 
     move-result-object v13
+
+    # HidDiag probe: same scratch-register trick as above.
+    iget-object v14, v1, Lcom/colorplay/app/core/i0;->n:Lcom/colorplay/app/core/i0$n;
+
+    invoke-static {v14, v13}, Lcom/colorplay/app/HidDiag;->command(Ljava/lang/Object;Ljava/lang/Object;)V
 
     const/16 v17, 0x0
 
@@ -24116,6 +24127,9 @@
     :try_start_9
     iget-object v3, v0, Lcom/colorplay/app/core/i0;->n:Lcom/colorplay/app/core/i0$n;
 
+    # HidDiag probe: read-only call inside try block, no register type change.
+    invoke-static {v3, v10}, Lcom/colorplay/app/HidDiag;->descriptor(Ljava/lang/Object;Ljava/lang/Object;)V
+
     .line 502
     .line 503
     array-length v5, v10
@@ -24986,7 +25000,7 @@
     .catchall {:try_start_0 .. :try_end_0} :catchall_8
 
     .line 30
-    const/4 v7, 0x2
+    const/4 v7, 0x6
 
     .line 31
     const/4 v12, 0x1

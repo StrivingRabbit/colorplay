@@ -82,14 +82,28 @@ public final class AudioRescue {
      * 单次会话内最多启动几条重试链。
      * 没有这个上限就会出现「重试被拒 -> 被拒日志再次触发重试」的死循环，
      * 一旦音频确实修不好（比如车机不支持该路音频），就会无限重试耗电。
+     *
+     * <p>这里只约束「普通重试链」（{@link #schedule} / {@link #step}）。
+     * 管线停滞走 {@link #rescuePipelineStall()} 这条独立路径，不占 chains，
+     * 改由 {@link #PIPELINE_RESCUE_COOLDOWN_MS} 单独限流——两条路径正交，
+     * 不能用一个上限同时卡住，否则管线卡死时会被已耗尽的重试链挡住。</p>
      */
-    private static final int MAX_CHAINS = 3;
+    private static final int MAX_CHAINS = 8;
 
     /** 我们自己发出的恢复请求，在此时长内的拒绝结果不再当作新的触发源 */
     private static final long SELF_REQUEST_GRACE_MS = 3000L;
 
     /** 连续正常超过该时长后，把已用重试链次数清零（长会话中途再次出故障仍可救） */
     private static final long HEALTHY_RESET_MS = 60000L;
+
+    /**
+     * 音频管线停滞（发送线程卡死）独立重建的冷却时长。
+     *
+     * <p>pipeline_stall 是「采集源有 PCM、但发送线程不再取帧」的硬故障信号，
+     * 必须立即重建，不能跟共享重试链抢 chains/pending 配额。冷却只是防止
+     * 重建后立刻又卡死时无限重建。</p>
+     */
+    private static final long PIPELINE_RESCUE_COOLDOWN_MS = 30000L;
 
     private static final Handler HANDLER = new Handler(Looper.getMainLooper());
 
@@ -134,6 +148,7 @@ public final class AudioRescue {
     private static int chains;
     private static long lastResumeSentAt;
     private static long healthySinceAt;
+    private static long lastPipelineRescueAt;
 
     /* ---- 服务实例（仅用于调用重建桥接，弱引用避免泄漏） ---- */
     private static java.lang.ref.WeakReference<Object> svcRef;
@@ -196,10 +211,11 @@ public final class AudioRescue {
         }
         String ps = checkPipelineStall();
         if (ps != null) {
-            /* 音频在播但重采样器卡死：重建音频会话把管线救回来 */
-            if (!pending) {
-                schedule("pipeline_stall");
-            }
+            /* 音频在播但发送线程卡死：这是最严重的故障，必须独立重建，
+               不能依赖 schedule()——它会被 chains 上限 / pending 卡住 /
+               session 状态判断拦下（现网已观察到 pipeline_stall 报告后
+               从未真正触发救援）。 */
+            rescuePipelineStall();
             return ps;
         }
         return null;
@@ -625,6 +641,60 @@ public final class AudioRescue {
         }
     }
 
+    /**
+     * 音频管线停滞（发送线程卡死）的独立救援：绕过重试链，直接重建音频会话。
+     *
+     * <p>与 {@link #step()} 不同，这里不占 chains 配额、不受 pending 限制，
+     * 因为「发送线程卡死」是最需要立即重建的场景；一旦线程停摆，等心跳停
+     * 20 秒再救就太迟，车机会先因长时间无声而断开连接。</p>
+     *
+     * <p>也正因为要立刻重建，这里无条件调用 {@link #callRebuild}，不像
+     * {@link #step()} 那样先用 {@link #needsRebuild()} 判断——管线停滞本身就
+     * 等价于「现有会话不可用」。调用方是 synchronized 的 onLog，冷却状态的
+     * 读写已在同一把锁内。</p>
+     */
+    private static void rescuePipelineStall() {
+        final Context c = appCtx;
+        final Object svc = svcRef == null ? null : svcRef.get();
+        if (c == null || svc == null) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        // lastPipelineRescueAt == 0 表示本进程从未救援过。elapsedRealtime() 从开机
+        // 起算，开机 30 秒内它本身就小于冷却值；不加 >0 判断会把开机阶段首次
+        // 管线停滞误当成「冷却中」直接吞掉（恰恰是上车时最需要救援的时段）。
+        if (lastPipelineRescueAt > 0 && now - lastPipelineRescueAt < PIPELINE_RESCUE_COOLDOWN_MS) {
+            return;
+        }
+        // 冷却标记必须放在前置条件都满足之后，否则 svc 不可用时也会白占 30 秒。
+        lastPipelineRescueAt = now;
+        final int rate = fmtRate;
+        final int channels = fmtChannels;
+        final int bits = fmtBits;
+        final long packets = lastPackets;
+        final int stuck = stuckWindows;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean rebuilt = callRebuild(svc, rate, channels, bits);
+                boolean sent = sendResume(c);
+                synchronized (AudioRescue.class) {
+                    pushOutbox("AUDIO_RESCUE_ATTEMPT n=1/1 reason=pipeline_stall"
+                            + " rebuilt=" + rebuilt
+                            + " resume_sent=" + sent
+                            + " fmt=" + rate + "/" + channels + "/" + bits
+                            + " packets_total=" + packets
+                            + " stuck_windows=" + stuck);
+                }
+            }
+        }, "ocarplay-audio-pipeline-rescue");
+        try {
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static boolean sendResume(Context c) {
         try {
             Intent it = new Intent();
@@ -754,6 +824,7 @@ public final class AudioRescue {
         stallCount = 0;
         pipelineStallAt = 0L;
         pipelineStallReported = false;
+        lastPipelineRescueAt = 0L;  // 0 = 从未救援，配合 rescuePipelineStall 的 >0 判断
         priorityLogged = false;
         troubleSeen = false;
         stateCleared = false;

@@ -7235,7 +7235,7 @@
     int-to-long v1, v1
 
     .line 6
-    const-wide/16 v3, 0xbb8
+    const-wide/16 v3, 0x7d0
 
     .line 7
     .line 8
@@ -14227,7 +14227,7 @@
 
     .line 492
     .line 493
-    const-wide/16 v0, 0xfa0
+    const-wide/16 v0, 0x3e8
 
     .line 494
     .line 495

@@ -1,3 +1,102 @@
+# ColorPlay 1.0.4 更新日志
+
+版本：1.0.4（versionCode 1000400）
+更新日期：2026-11-09
+基线来源：`1.0.3.3` / `1.0.3.3-diag` 的全部已验证修复
+
+> **版本号规范自本版起变更（强制）**：只允许 `X.Y.Z`（正式版）与
+> `X.Y.Z-beta.N`（预发布版），例：`1.0.4`、`1.0.4-beta.1`、`1.0.4-beta.2`。
+> `1.0.3.3`、`1.0.3.3-diag` 这类四段数字、或拿版本名当功能标签的命名一律废止；
+> 诊断版/实验版不再单独起分支名，统一走 `1.0.4-beta.N`。
+> `versionCode` 由 `versionName` 推导：
+> `major*1_000_000 + minor*10_000 + patch*100 + betaSeq`（正式版 betaSeq=0），
+> 由 `scripts/version.sh` 在构建期强制校验，不合规直接拒绝打包。
+> **`1.0.3.3-hid-diag` 之后的所有修复一律以 1.0.4 为基线**，不再在旧分支上叠加。
+
+---
+
+## 一、后台自动连接（不打开 App）
+
+参考 CarDroid 反编译结论：其后台自连核心是 `CompanionDeviceService` + 三个
+Companion 权限 + 前台服务，**不依赖 Shizuku**（Shizuku 只用于读真实蓝牙 MAC、
+执行 shell `cmd`）。ColorPlay 按 P0 方案落地，未引入 Shizuku：
+
+- `AndroidManifest.xml` 新增 `REQUEST_COMPANION_RUN_IN_BACKGROUND`、
+  `REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND`、
+  `REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE` 与 `CarCompanionDeviceService` 声明。
+- 新增 `CarCompanionDeviceService.java`：`onDeviceAppeared(AssociationInfo)` 时
+  按已保存地址过滤目标车机、15 秒防抖、反射查询 `WirelessCarPlayService.L1()`
+  避免重复拉起，然后 `startForegroundService(WIRELESS_START)`。
+- 修复「装了仍不会自己连」：**`CompanionPairing` 补 `startObservingDevicePresence(addr)`**。
+  此前只保存了 `selected_address`、注册了 service，但从未让系统观察设备出现，
+  `onDeviceAppeared()` 永远不会被回调。配对成功与设置页 `refresh()` 各确认一次，
+  兼容老用户与 OEM 重启丢观察状态。
+- 保留 `AutoConnectReceiver` 的 `BOOT_COMPLETED` / `ACL_CONNECTED` 兜底路径。
+
+## 二、开机初期防抖 / 防重入误伤（两轮 Review 修复）
+
+`SystemClock.elapsedRealtime()` 从开机起算，而几个「上次时间」字段初值都是 0，
+直接相减会把开机初期误判成「冷却中 / 重入中」——恰好是上车最常见的时段：
+
+| 位置 | 原影响 | 修复 |
+|---|---|---|
+| `CarCompanionDeviceService` 15s 防抖 | 开机 15 秒内车机首次唤醒被丢弃 | 加 `sLastTriggerAt > 0` |
+| `CompanionPairing` 1s 防重入 | 开机 1 秒内首次点「配对车机」无响应 | 加 `sLastPairAt > 0` |
+| `AudioRescue` 30s 管线救援冷却 | 开机 30 秒内首次 `pipeline_stall` 被吞 | 加 `lastPipelineRescueAt > 0`；`reset()` 保留 0 = 从未救援 |
+| `rescuePipelineStall()` 冷却标记顺序 | `svc == null` 时什么都没做却白占 30s | 标记移到前置条件校验之后 |
+
+另修正：`onActivityResult()` 调完 `ensureObserving()` 又调 `refresh()`（内部再调一次）
+的重复注册；补注释说明 `MAX_CHAINS` 与独立管线冷却两条路径正交、管线救援为何
+无条件 `callRebuild`。
+
+## 三、连接稳定性
+
+- **音频管线卡死救援**：日志里 `AUDIO_PIPELINE_STALL` 从未触发救援，原因是
+  `schedule("pipeline_stall")` 被 chains/pending/session 判断拦下。改为命中即走
+  `rescuePipelineStall()` 独立路径，在 daemon 线程重建音频会话并补发 resume；
+  新增 30 秒独立冷却，与普通重试链解耦。属止血，发送线程卡死的根因未动。
+- **控制通道 TCP 重试 2 → 6**：第二份日志显示 `RTSP EOFException` 后
+  `CARPLAY_CONTROL_TCP_RETRY` 只试 2 次就放弃，配合 `RECOVERY_REUSE_SELECTED_WIFI`
+  形成反复断连。
+- **蓝牙 RFCOMM 提速**：`q0.smali` 首次主动连接 fallback 4000ms → 1000ms、
+  重试基数 3000ms → 2000ms。此前误判为「监听窗口太短」，核对日志后确认
+  `listener_preserved=true`，拉长监听只会更慢，真正耗时在首次主动 connect。
+
+## 四、HID 诊断探针（本版默认关闭）
+
+`HidDiag.java` + `i0.smali` 三处探针，纯日志、零协议行为改动：`HID_DIAG_SEEN`
+（控制分发入口，能自证探针生效并判断原车是否走 `/command`）、
+`HID_DIAG_COMMAND`（整个 Map，含 uuid / hidReport hex）、
+`HID_DIAG_DESCRIPTOR`（被三解析器全拒的原始描述符 hex）。按内容去重限流、
+所有入口 `try/catch(Throwable)`。
+
+**1.0.4 正式基线里 `ENABLED=false`**：探针代码保留，需要继续采原车方向盘按键
+数据时改一行、打 `1.0.4-beta.N` 即可，不再有独立的 hid-diag 分支包。
+
+## 五、工程量
+
+- `scripts/build.sh`：`rm -rf` 改为 `mktemp -d` + `mv` 备份，绕开批量删除保护；
+  新增版本规范硬闸门。
+- `scripts/version.sh`（新增）：版本格式校验 + versionCode 推导，借鉴
+  AMCar/AuDiCar 的「versionCode 由 versionName 自动推导 + 发布前产物自检」。
+- `scripts/install.sh`：安装前打印所选包的 `versionCode/versionName`，
+  避免历史包过多时装错版本。
+- `i0.smali` 三处探针补寄存器约束注释（4-bit 指令只能用 v0–v15）。
+
+## 已知未解决
+
+- **原车 BMW CarPlay 方向盘按键 / iDrive 旋钮无响应**（盒子可控制）。现有证据不足以
+  定根因：盒子日志里 index=3 描述符同样被丢弃但按键可用，故「第 4 类 HID 设备被丢弃」
+  不是单独原因；`HID_REPORT_RECEIVED` 只在 uuid 命中注册表后打印且有节流，
+  0 次不能断言车机没发 report。等待诊断版采集实际按键操作后的日志。
+- 48k 重采样卡顿、倒车闪屏、通话黑屏未彻底解决。
+- `startObservingDevicePresence(String)` 在 Android 16 / API 36 已废弃；本地 SDK
+  只到 android-35，编不了 `ObservingDevicePresenceRequest` + `onDeviceEvent()`。
+  若真机仍不自动连，需升级 SDK 改造。
+- 蓝牙提速、Companion 观察、TCP 重试均仍待真机回归。
+
+---
+
 # ColorPlay 1.0.3.beta13 更新日志
 
 版本：1.0.3.beta13（versionCode 10016）

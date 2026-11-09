@@ -19,9 +19,13 @@ import android.widget.Toast;
  * ColorPlay 配对车机入口（系统设备选择器）。
  *
  * 点击后调 CompanionDeviceManager.associate 弹出系统「选择设备」界面；用户在
- * onActivityResult 里选中设备后，把该设备地址写入 wireless-ui/selected_address，
- * 作为自动连接的目标车机。这样即使 Android 16+ 不再回调 onDeviceAppeared，
- * 选择结果依然能用于 ACL_CONNECTED 匹配。
+ * onActivityResult 里选中设备后，把该设备地址写入 wireless-ui/selected_address。
+ *
+ * <p>该地址同时服务两条后台唤醒路径：① 传给
+ * {@link CompanionDeviceManager#startObservingDevicePresence(String)}，让系统回调
+ * CarCompanionDeviceService.onDeviceAppeared（配对成功与设置页刷新时各确认一次）；
+ * ② 供 smali 侧 AutoConnectReceiver 在 ACL_CONNECTED 广播里做兜底匹配。
+ * 只保存地址而不调用 ①，onDeviceAppeared 永远不会被触发。</p>
  */
 public final class CompanionPairing {
 
@@ -114,7 +118,8 @@ public final class CompanionPairing {
         }
         // 防重入：连点不会叠开多个选择器
         long now = SystemClock.elapsedRealtime();
-        if (now - sLastPairAt < REENTRY_GUARD_MS) {
+        // 0 = 从未点击；elapsedRealtime() 开机 1 秒内会误判为重入而吞掉首次点击。
+        if (sLastPairAt > 0 && now - sLastPairAt < REENTRY_GUARD_MS) {
             return;
         }
         sLastPairAt = now;
@@ -180,6 +185,7 @@ public final class CompanionPairing {
             p.edit().putString(KEY_ADDR, addr).apply();
             Toast.makeText(activity, "已记录车机：" + addr, Toast.LENGTH_SHORT).show();
             Log.i(TAG, "pairing saved addr=" + addr);
+            // refresh() 内部已经调用 ensureObserving()，这里不再重复注册观察。
             refresh(activity);
         } catch (Throwable t) {
             Log.w(TAG, "onActivityResult failed", t);
@@ -193,6 +199,38 @@ public final class CompanionPairing {
         }
         boolean has = !currentAddr(a).isEmpty();
         SettingRow.refreshAll(a, TITLE, stateFor(a), !has);
+        // 每次打开/刷新设置页都确认系统仍在观察车机存在（幂等，重复调用无害），
+        // 防止部分 OEM 在重启后丢失观察状态。
+        ensureObserving(a);
+    }
+
+    /**
+     * 让系统开始观察车机是否存在 —— 这是 CompanionDeviceService.onDeviceAppeared()
+     * 能被回调的前提。
+     *
+     * <p>Android 12 (API 31) 起，必须显式调用
+     * {@link CompanionDeviceManager#startObservingDevicePresence(String)}，系统才会监测
+     * 已关联设备的出现；否则 onDeviceAppeared 永不触发，后台自动连接无从谈起。</p>
+     */
+    private static void ensureObserving(Context c) {
+        try {
+            CompanionDeviceManager cdm = c.getSystemService(CompanionDeviceManager.class);
+            if (cdm == null) {
+                return;
+            }
+            String addr = currentAddr(c);
+            if (addr == null || addr.isEmpty()) {
+                return;
+            }
+            if (!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(addr)) {
+                return;
+            }
+            cdm.startObservingDevicePresence(addr);
+            Log.i(TAG, "observing device presence: " + addr);
+        } catch (Throwable t) {
+            // 设备未关联 / 无权限 / OEM 不支持观察：静默降级到 ACL 广播路径
+            Log.w(TAG, "startObservingDevicePresence failed", t);
+        }
     }
 
     /**

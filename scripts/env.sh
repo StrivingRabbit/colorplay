@@ -22,6 +22,7 @@ CP_ADB="${CP_ADB:-$(command -v adb || echo "$HOME/platform-tools/adb")}"
 CP_D8="$CP_BT/d8"
 CP_ZIPALIGN="$CP_BT/zipalign"
 CP_APKSIGNER="$CP_BT/apksigner"
+CP_AAPT2="$CP_BT/aapt2"
 
 cp_require_tools() {
   local missing=0
@@ -29,7 +30,7 @@ cp_require_tools() {
     command -v "$t" >/dev/null 2>&1 || { echo "缺少工具: $t" >&2; missing=1; }
   done
   [[ -n "$CP_APKTOOL" && -x "$CP_APKTOOL" ]] || { echo "缺少工具: apktool" >&2; missing=1; }
-  for t in "$CP_D8" "$CP_ZIPALIGN" "$CP_APKSIGNER" "$CP_PLATFORM"; do
+  for t in "$CP_D8" "$CP_ZIPALIGN" "$CP_APKSIGNER" "$CP_AAPT2" "$CP_PLATFORM"; do
     [[ -e "$t" ]] || { echo "缺少文件: $t" >&2; missing=1; }
   done
   [[ $missing -eq 0 ]] || return 1
