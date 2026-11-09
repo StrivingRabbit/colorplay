@@ -34,7 +34,7 @@ public final class HidDiag {
      * 原车方向盘按键数据——诊断包不再另起 hid-diag 分支，统一走 beta 版本号。
      * 探针代码与三处 smali 调用长期保留在基线里（零行为改动）。
      */
-    private static final boolean ENABLED = false;
+    private static final boolean ENABLED = true;
 
     private static final String TAG = "HidDiag";
     /** 单行日志上限；关键字段一律前置，被截断的只会是尾部那张完整 Map。 */

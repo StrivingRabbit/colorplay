@@ -76,7 +76,9 @@ public final class AudioRescue {
     private static final long HEALTHY_WINDOW_MS = 15000L;
 
     /** 自己的日志最多缓存几条，供下一次日志回调带出去 */
-    private static final int OUTBOX_MAX = 4;
+    /** 扩容到 16：SessionGuard 接入后诊断行变多，避免旧的音频救援诊断被挤掉。
+     *  SessionGuard 自己有独立队列，这里只是给原有诊断留足缓冲。 */
+    private static final int OUTBOX_MAX = 16;
 
     /**
      * 单次会话内最多启动几条重试链。
@@ -175,6 +177,11 @@ public final class AudioRescue {
         if (line == null || line.length() < 2) {
             return null;
         }
+        /* SessionGuard 是 classes2.dex 里挂在同一个日志流上的会话守护。
+           必须放在最前面：它对每一行都要采样（阶段打点 / 环形缓冲 / 静默检测），
+           早退路径也不能漏。它的诊断走自己的队列，由本类 pollOutbox() 带出，
+           不新增 smali 触点，也不挤占下面的音频救援诊断。 */
+        SessionGuard.feed(ctx, line);
         if (ctx != null) {
             /* 服务实例只在变化时更新，避免每行日志都新建一次弱引用 */
             Object cur = svcRef == null ? null : svcRef.get();
@@ -237,6 +244,7 @@ public final class AudioRescue {
 
     /** 会话结束时由服务调用，清干净全部状态。 */
     public static synchronized void onSessionEnd() {
+        SessionGuard.onSessionEnd();
         reset();
     }
 
@@ -803,6 +811,12 @@ public final class AudioRescue {
     }
 
     private static String pollOutbox() {
+        /* SessionGuard 的诊断走自己的队列，优先取一条，再取本类原有的诊断。
+           每次 onLog 最多输出一条附加诊断，避免刷屏；两个队列互不挤占。 */
+        String guard = SessionGuard.poll();
+        if (guard != null) {
+            return guard;
+        }
         if (OUTBOX.isEmpty()) {
             return null;
         }

@@ -48,7 +48,7 @@ fi
 # 诊断开关靠手工改 Java 常量切正式版 / beta 版，构建时把当前值打出来，
 # 并对「正式版却开着探针」直接告警，避免忘记关。
 echo "    诊断开关:"
-for f in HidDiag; do
+for f in HidDiag SessionGuard; do
   grep -nE "private static final boolean (ENABLED|MUSIC_QUIET_ENABLED)" \
     "$CP_SRC/com/colorplay/app/${f}.java" | sed "s|^|      ${f}.java:|"
 done

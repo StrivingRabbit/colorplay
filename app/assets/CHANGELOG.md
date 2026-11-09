@@ -1,3 +1,126 @@
+# ColorPlay 1.0.4-beta.2 更新日志
+
+版本：1.0.4-beta.2（versionCode 1000402）
+更新日期：2026-11-09
+基线：**1.0.4 / 1.0.4-beta.1**（本版只做缺陷修正，不含协议行为改动）
+
+> 对 1.0.4 基线、版本规范闸门与 beta.1 迁移代码做了两轮 Review。
+> **beta.2 仍不是方向盘按键修复版**，诊断探针继续开启，仍需真车采数据。
+
+---
+
+## 一、第一轮：正确性缺陷修正
+
+| # | 问题 | 后果 | 修正 |
+|---|---|---|---|
+| 1 | 失败快照由守护线程处理，但那段逻辑放在 `if (!sInSession) continue;` 之后；而两个失败触发点都会先 `endSession()` 关掉会话 | **快照功能完全不可达**，一次都不会落盘 | 快照与音乐兜底移到 `!sInSession` 判断之前，无条件处理 |
+| 2 | 把 `TRANSPORT_END` 当成「会话结束」 | 真车日志是「MEDIA_READY → 3s 后 TRANSPORT_END → 25s 后 MEDIA_READY」的**同会话反复断连**；每次都恢复本机音乐（A2DP 重新挡住 iAP2 窗口，正好抵消连接提速）并关掉后续所有守护 | 改为只累计 `transport_drops`、在未就绪时记失败；会话结束只认服务的 `AudioRescue.onSessionEnd()` |
+| 3 | `HidDiag` 的日志经 `i0$n.a → WirelessCarPlayService$c.a → G2 → AudioRescue.onLog` **回灌** `SessionGuard.feed()` | 高频 `HID_DIAG_SEEN` 刷新「最后一行日志时间」→ `LOG_SILENCE` 永不触发；诊断行挤占环形缓冲 → 快照里全是自产日志 | `feed()` 开头过滤 `HID_DIAG_` / `SESSION_GUARD ` / `AUDIO_*` 自产诊断前缀 |
+| 4 | 失败快照从 `ArrayDeque` 头部取 120 行 | 取到的是**最旧** 120 行，失败现场在尾部，快照没有现场 | 改为取最近 120 行 |
+| 5 | `begin()` 先入队 `SESSION START` 再清空缓冲 | 会话起点那行被自己清掉 | 调整为先 `begin()` 后入队 |
+| 6 | `HID_INPUT_MODE_ACCEPTED` 被当作「链路就绪」 | 它是 `report_received=false` 的假确认且每 slot 一条（日志 75 次），可能提前误设成功、提前恢复音乐；`HID_INPUT_MODE_SENT` 重发还会让阶段从 ACTIVE 退回 SETUP | ACTIVE 只认 `CARPLAY_MEDIA_READY`；阶段增加单调性，同一会话只前进不后退 |
+| 7 | 阶段关键字 `CARPLAY_WIFI` / `WIFI_JOIN` / `handoff` / `AUDIO_STREAM_STARTED` / `SESSION END` | 三份真车日志命中 **0 次**，WIFI_HANDOFF 整段跳过 | 换成实测标记：`WIFI_AUTHENTICATED_TARGET`、`WIFI_NETWORK_REQUEST_SUBMITTED`、`IAP2_WIFI_TRANSPORT_READY_*`、`RFCOMM_SELECTED_PEER_ACCEPTED` 等 |
+| 8 | 冷却字段 `sLastGapReportAt` 初值 0 直接与 `elapsedRealtime()` 相减 | 与上一轮 Review 修过的开机防抖是同一个坑：开机 30s 内首次 `LOG_SILENCE` 被吞 | 加 `== 0` 判断 |
+| 9 | `HidDiag.bind()` 把 logger/class/method 拆成三个 volatile 分步发布 | 无锁快速返回可能在 method 还是 null 时命中，首几条诊断只进 logcat，**可能正好丢掉 29 字节描述符 hex** | 合成不可变 `Binding` 对象，单次 volatile 发布 |
+| 10 | `dispatchKey()` 恒返回 `true`，日志写 `paused=true` / `resumed=true` | 把「已发出媒体键」当成「已确认暂停/恢复」 | 改 `void`，日志统一写 `*_issued=true`；恢复标记放到实际发出之后 |
+| 11 | 快照文件名只精确到秒 | 同一秒多次失败互相覆盖 | 加毫秒 |
+| 12 | 版本闸门边界漏洞 | `1.0.4-beta.` 被当成合法正式版；`-beta.01` / `01.0.4` 前导零放行；`1.08.4` 触发 shell 八进制报错；`3000.0.0` 推出超 32 位的 code | 拒绝前导零与空 beta 序号、统一 `10#` 进制、限制 code ≤ 2147483647 |
+| 13 | `install.sh` 算出了 `$DEVICE` 却所有 adb 命令都不带 `-s` | 多设备时可能装一台、校验另一台；badging 用 `head -1` 遇 warning 会解析失败 | 统一 `-s "$DEVICE"`；改用 `grep -m1 '^package:'`；文件名不含版本名时告警 |
+| 14 | 会话失败结束时立刻恢复音乐 | 与 AuDiCar `MusicQuiet` 的 `forget()` 语义相反，且会挡住下一次重连 | 只有「成功过」才在结束恢复；失败时保持静音由 180s 超时兜底恢复（不会永久暂停） |
+| 15 | 失败快照的数据在守护线程下个 tick 才去读 RING / 计数器，而失败后 app 常立刻重连，`begin()` 会清空缓冲并把计数归零 | 落盘时拿到的是**新会话的空现场**，最需要保留的那一段反而没了 | `markFail()` 当场把 reason / stage / 三个计数 / 最近 120 行定格成不可变 `Failure` 对象并 volatile 发布，守护线程只负责消费和写盘 |
+| 16 | 上一会话失败保留静音后，新会话 `quietMusic()` 直接跳过，超时窗口仍从上次暂停起算 | 新会话刚发起连接时 180s 超时触发恢复，A2DP 重新出声正好挡住这一轮 iAP2 窗口 | 新会话重置 `sPausedAt`（重新给完整 180s），且不重复发 PAUSE |
+
+## 二、第二轮：逻辑混乱与可维护性
+
+1. `SessionGuard` 类注释仍写「诊断文本复用 AudioRescue 现有的 outbox」，但实现早已改为**独立队列**；来源列表说「四套」实际五项 → 重写接线说明，补一张「状态模型」注释表，明确 `sInSession` / `sSucceeded` / 快照触发时机。
+2. `sRebuilds` 把「停滞检测」「TCP 重试」「救援尝试」混叫「重建」，文案却写「连续 3 次重建未稳定」→ 更名 `sRecoveryEvents`，文案改为「本会话累计恢复/重试事件（仅观测）」，计数写进失败快照。
+3. `budgetOf()` 数值与 AuDiCar 原文的 180/15/60/15/15/15 不同，注释却说「按 AuDiCar 五段式划分」→ 说明数值是按 ColorPlay 实测 BT 阶段（4 轮 5s connect + 3/6s 退避 + discovery fallback ≈ 90s）调整。
+4. `build.sh` 头部仍写 `apksigner(v1+v2)`，与实际启用 v3 不符；且项目长期笔记里写的「发布前产物自检」一直没实现 → 补上 `aapt2 dump badging` 回读，包内 `versionName/versionCode` 与 `apktool.yml` 不一致直接构建失败。
+5. 正式版 / beta 版靠手工改 `HidDiag.ENABLED`，容易忘 → 构建输出打印两个 Java 文件的开关值，并对「正式版却开着探针」告警。
+6. 失败快照新增 `transport_drops` / `recovery_events` / `rfcomm_failures` 三个计数字段，让「临近导出日志时断断续续」可量化，而不只是文字描述。
+7. `build.sh` 输出文件名不含版本名时告警，避免再出现「两个包哪个是哪个」。
+
+## 三、本版验证
+
+- 版本闸门：bash / zsh 双跑，合法值全过，14 组非法/不自洽组合全部被拦；错误信息中紧邻中文标点的变量改用 `${var}` 定界，不再丢值。
+- 构建、v3 验签、**包内版本自检**、dex 全量校验（`compile -m verify`）、模拟器冷启动均通过。
+- `1.0.4` → `1.0.4-beta.1` → `1.0.4-beta.2` 为升版链（1000400 → 1000401 → 1000402），可直接覆盖安装。
+
+---
+
+# ColorPlay 1.0.4-beta.1 更新日志
+
+版本：1.0.4-beta.1（versionCode 1000401）
+更新日期：2026-11-09
+基线：**1.0.4**（本版只做增量，1.0.4 的全部修复都在）
+
+> 这是新版本规范下的第一个 beta 包。`1.0.3.3-hid-diag` 之后的所有修复
+> 都从 1.0.4 基线出发，不再另起 hid-diag 分支名。
+>
+> **注**：本版守护实现经两轮 Review 发现多处缺陷，行为修正见 1.0.4-beta.2；
+> 下面「会话结束恢复音乐」等描述仅对应 beta.1 当时的实现。
+
+---
+
+## 一、从 AMCar / AuDiCar 迁移的功能
+
+参考仓库：`cnb.cool/xi_zhu/AuDiCar`（AMCar，Android 手机充当无线 CarPlay 发送端，
+自己实现 iAP2 / AirPlay，Kotlin 无混淆，实测适配奥迪 MIB3 与宝马 MGU-55 / iD8.5）。
+本轮把其中**有真车实测背书、且不碰方向盘 HID 主链路**的部分迁移过来。
+
+实现要点：`AudioRescue.onLog()` 本来就是 classes2.dex 里接收「每一行连接日志」的
+入口，因此新增的 `SessionGuard.java` 全部经它接线，**0 处新增 smali 触点**，
+诊断文本复用现有 outbox，用户用平时同一个「导出日志」入口即可看到。
+
+| # | 迁移内容 | AuDiCar 来源 | 本版行为 |
+|---|---|---|---|
+| 1 | 五段式阶段打点 | `diag/SessionStage.kt` | `SESSION_GUARD STAGE START -> BT -> WIFI_HANDOFF -> SETUP -> ACTIVE`，带每段耗时；阶段卡住超时打 `SESSION_STAGE_TIMEOUT`（**只写日志，不干预流程**） |
+| 2 | 停摆看门狗 | `docs/1.0.41-stall-breaker-observability.md` §1/§3 | 守护线程 1s tick：`MAIN_LOOP_GAP` 区分系统冻结、`LOG_SILENCE` 区分协议侧静默。判据是「距最后一行日志多久 / tick 间隔多久」，不是「帧率低」，避免通话/低帧率被误判 |
+| 3 | 失败会话现场快照 | `diag/SessionTrace.kt` | 平时只在内存留 600 行环形缓冲；判定失败（`TRANSPORT_END` 先于链路就绪、RFCOMM 连续 3 次不可用、会话在就绪前结束）才把关键行写进连接日志，并把完整窗口落盘 `getExternalFilesDir()/session_trace_fail_*.log`，保留最近 5 个。解决「临近导出日志时断断续续、现场已过」 |
+| 4 | 连续重建熔断（观测版） | 同上 §2 | 连续 3 次 `AUDIO_RESCUE_ATTEMPT` / `AUDIO_PIPELINE_STALL` / `CARPLAY_CONTROL_TCP_RETRY` 打 `REBUILD_BREAKER`。**本版只观测、不主动中断**，避免影响已验证的重试链 |
+| 5 | **连接前暂停本机音乐** | `media/MusicQuiet.kt` + `MusicQuietTiming.kt` | 会话开始且 `AudioManager.isMusicActive` 时用系统媒体键暂停，链路就绪 / 会话结束 / 180s 超时三处恢复，且只恢复自己暂停过的。AuDiCar 实测根因：手机在播音乐 → A2DP 有活跃流 → 车机把手机当蓝牙音频源、不开 iAP2 SDP 窗口，暂停后 **71.4s → 10.9s**。直接针对「蓝牙连接慢」 |
+
+第 5 项是本版唯一会改变系统状态的行为。若真机出现「音乐被无故暂停」，
+把 `SessionGuard.MUSIC_QUIET_ENABLED` 置 `false` 重新构建即可单独关掉；
+`SessionGuard.ENABLED` 置 `false` 则关闭全部守护输出。
+
+所有入口整体 `try/catch(Throwable)`，守护线程为 daemon，落盘只发生在失败后
+且只在守护线程做 IO，不给连接主链路引入阻塞或崩溃点。
+
+## 二、HID 诊断探针开启
+
+`HidDiag.ENABLED` 由 1.0.4 的 `false` 改为 `true`。装本版即可继续采
+`HID_DIAG_SEEN` / `HID_DIAG_COMMAND`（含 uuid、hidReport hex）/
+`HID_DIAG_DESCRIPTOR`，不用再装旧的 `1.0.3.3-hid-diag` 包。
+
+## 三、调查结论：方向盘按键为什么本轮不动
+
+AuDiCar 的 `docs/PROTOCOL-NOTES.md` §9c 与 `input/ConsumerKeys.kt` 给出了
+ColorPlay 缺失的三条关键事实，已定位但**本轮冻结、等真车诊断数据后再改**：
+
+1. `hidSetInputMode` 走 CONTROL 通道拿到的 status=200 是「假确认」，应走
+   **EVENT 通道**；未真正武装 HID，车机根本不会发 `hidSendReport`。
+2. ColorPlay 的 `i0.z0()` 只遍历 `I0/J0/K0` 三张注册表生成 input mode，
+   而原车 `CAPS hid=4 knobs=1 keys=2` 有 4 个 HID 设备，
+   **`slot 3` 从未被武装**——盒子按键能用是因为它走已武装的 slot 2。
+3. 硬编码的 3 类描述符分类器认不出第 4 类（日志
+   `HID_TOUCH_UNSUPPORTED index=3 bytes=29 reason=DESCRIPTOR`）；
+   AuDiCar 改为通用 HID 描述符解析 + 按 Usage Page 路由。
+   另：HID Array 报告的字节是 **Usage 数组下标**而非 Usage ID
+   （实测「下一首」=0x05 → usages[5]=0xB5），位图报告则要按 bit 展开。
+
+这三项都要动 smali 核心链路并做盒子回归，贸然上线有把本来能用的盒子
+也弄坏的风险。先用本版探针拿到原车的 uuid / hidReport / 描述符原始字节，
+再在 `1.0.4-beta.2` 落地。
+
+## 四、本版验证
+
+- 版本规范闸门：`1.0.4-beta.1 -> 1000401 OK`。
+- 构建、v3 验签、dex 全量校验（`compile -m verify`）、模拟器冷启动均通过。
+- `1.0.4` 正式包与 `1.0.4-beta.1` 可覆盖安装（1000400 → 1000401，升版）。
+
+---
+
 # ColorPlay 1.0.4 更新日志
 
 版本：1.0.4（versionCode 1000400）
