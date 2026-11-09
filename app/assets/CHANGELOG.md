@@ -1,14 +1,170 @@
+# ColorPlay 更新日志
+
+> **全局勘误（2026-11-09）**：本文件 1.0.4「一、后台自动连接（不打开 App）」、
+> 1.0.3「新增：上车自连自启动」以及历史 beta 章节，记录的是当时的实现尝试。
+> **「不打开 App 后台自动连接」经真车实测未完成，不是已交付功能**。
+> 当前请从 App 内选择车机发起连接。历史条目保留不改，以保留改动脉络。
+>
+> **术语勘误（2026-11-09）**：历史章节里的「48k 重采样卡顿」把三类不同问题混为
+> 一谈，且 AuDiCar 的 48→44.1 重采样漂移在 ColorPlay **未确证存在**。
+> 详见 1.0.4-beta.4 章节「一、为什么从『48k 修复』改成『音频诊断』」。
+
+---
+
+# ColorPlay 1.0.4-beta.4 更新日志
+
+版本：1.0.4-beta.4（versionCode 1000404）
+更新日期：2026-11-09
+基线：**1.0.4-beta.3**（含全部按键修复尝试与诊断探针）
+性质：**音频诊断版** —— 不含任何音频修复，只增加只读观测，用于真车日志定因
+
+## 一、为什么从「48k 修复」改成「音频诊断」
+
+上一轮根据 AuDiCar `docs/1.0.47-silent-autoconnect-and-48k.md` 判断 ColorPlay
+存在同样的「AAC 候选 44.1k 排在 48k 之前」问题，建议把 `s.smali` 的
+`filled-new-array {v4, v6}, [I`（`[44100, 48000]`）换成 `{v6, v4}`。
+**本轮两轮 Review 把这个判断整体推翻，该改动没有实施。**
+
+| 证据 | 结论 |
+|---|---|
+| `s.smali:4171` `ArrayList.sort(Comparator)` | 候选生成后会被全局重排，加入顺序不决定尝试顺序 |
+| `s.smali:3947-4028` 打分 `1e9 + (rate != 源采样率 ? 1e6 : 0) + ...` | 主键是「优先选与源采样率相同的档」 |
+| 比较器第 4 键 `thenComparingLong(s$d.h())` | 只有打分打平时才由格式位 `0x400000 < 0x800000` 让 44.1k 在前 |
+| 源=48000 / 源=44100 | 48k 本就第一 / 选 44.1k 是避免重采样的**正确行为** |
+
+- 所以换 `filled-new-array` 是 **no-op**；改到排序层强推 48k，会在源=44100 时
+  **多引入一次重采样**，属于有害改动。
+- AuDiCar 的 `aacOptions` 加入顺序就是最终顺序（`audioCandidates()` 里 AAC 部分没有
+  全局排序），ColorPlay 不是这套设计，**不能照搬**。
+- 交叉印证：AuDiCar `docs/audio-clock-drift.md` 记录「播几分钟开始卡顿」的真正根因是
+  **重采样器按包取整丢样本**（1.0.38 `PcmResampler` 有状态跨包相位修复），48k 优先
+  只是减少重采样发生；该文档还把「让 48k 引擎直接选 48k AAC 档」列为**未做、需真机验证**。
+- **术语勘误**：本文件历史章节里的「48k 重采样卡顿」是错误表述，它把
+  ①音频线程调度延迟导致的断续（1.0.3.beta11 已用 `THREAD_PRIORITY_URGENT_AUDIO` 修）、
+  ②nav TTS 切 44100↔48000 引发的 PCM skip / 编码器 reset 风暴（已在 `i0.smali` 去掉 reset）、
+  ③AuDiCar 的 48→44.1 重采样漂移 混为一谈。③在 ColorPlay **未确证存在**。
+
+## 二、本版做了什么（只观测，不改音频逻辑）
+
+新增 `src/com/colorplay/app/AudioDiag.java`（编进 `classes2.dex`），音频协商链路
+**只加两处只读静态触点**：
+
+| 触点 | 位置 | 记录 |
+|---|---|---|
+| `begin(String,int)` | `s.x()` 方法开头（v3=audioType、v0=源采样率） | 协商序号、audioType、源采样率 |
+| `onAttempts(Object)` | `p1.d()` 的 `:cond_4` 返回前（v0=去重+≤3 截断后的列表） | 逐档 SETUP **真正会尝试**的顺序、每档 rate / 格式位 / 流类型 |
+
+- 不放回 `s.x()` 返回处：那里是 **16 项候选池**，首档未必会被尝试。
+- 日志回灌不新增 smali 绑定：`AudioRescue.onLog()` 调 `AudioDiag.feed(line)`，
+  `pollOutbox()` 三队列轮转各取一条，`onSessionEnd()` 重置基线。
+- `feed()` 解析三类真机日志（首字母必须是 'A'，其余一行一个字符判断直接返回）：
+  - `AUDIO_READY MEDIA 48000/2/16 stream=100 type=compatibility converted=false`
+    → 实际选中档。PCM 通路下这是唯一会打印的日志；`AUDIO_CODEC_SELECTED` 只在
+    `s$d.g()`（AAC 标志）为真时输出，三份真机日志 **0 命中**。
+  - `AUDIO_FLOW ... source_rate/output_rate/codec/scheduler_late_max_us/
+    dropped_frames_total/encoder_resets_total` → 运行时是否重采样、调度延迟、丢帧。
+  - `AUDIO_FLOW_STALL` / `AUDIO_PIPELINE_STALL` / `AUDIO_RESCUE*` /
+    `AUDIO_PLAN_REJECTED` 等 → 停滞与救援事件，弥补「AUDIO_FLOW 不再来」时
+    `onFlow()` 覆盖不到的空档。
+- 诊断行统一前缀 `DIAG_AUDIO_`，首字母 'D' 避开 `AudioRescue.onLog()` 的 'A'/'N'
+  解析分支；`SessionGuard.isDiagnosticEcho()` 也拦同一前缀，不回灌自激。
+- `build.sh` 开关打印与正式版告警覆盖 HidDiag / SessionGuard / HidFix / AudioDiag
+  四个探针类。`HidDiag` / `HidFix` / `SessionGuard` 保持 beta.3 状态，**按键逻辑未改**。
+
+## 三、两轮 Review 发现并修正
+
+**第一轮：正确性缺陷**
+
+| # | 问题 | 修正 |
+|---|---|---|
+| 1 | 原 48k 改动被全局排序覆盖，且强推 48k 有害 | **整体撤销该改动**，改为诊断版（本版不含任何音频修复） |
+| 2 | 「实际选中档」完全没观测到：`AUDIO_CODEC_SELECTED` 在 PCM 真机 0 命中 | 改从 `AUDIO_READY` 解析 `48000/2/16 / stream / type / converted` |
+| 3 | `onPlan` 放在 `s.x()` 返回处，记的是 16 项候选池而非实际尝试的 ≤3 项 | 触点移到 `p1.d()` 的 `:cond_4`，重命名为 `onAttempts` |
+| 4 | `pollOutbox()` 声称三队列轮流，实际 SessionGuard 绝对优先且不推进 turn，会饿死其它队列 | 改为 `Math.floorMod(outboxTurn++, 3)` 三分支，每分支都把另两队列当兜底 |
+| 5 | `onFlow()` 在锁外读非 volatile 基线；节流提前 return 导致累计基线不推进 | 读/判/写全部合进同一个 `LOCK` 块，先无条件推进 `dropped/resets` |
+| 6 | 跨 dex 反射 `s$d` 可见性未核实 | 回读 `s$d.smali:1` 为 `public final`、四个 getter 均 public，不会抛 IllegalAccessException |
+| 7 | `build.sh` 正式版告警只查 HidDiag | 遍历 4 个探针类，并精确匹配 `ENABLED` 字段（避免 `MUSIC_QUIET_ENABLED` 误报） |
+
+**第二轮：逻辑混乱与可维护性**
+
+| # | 问题 | 修正 |
+|---|---|---|
+| 1 | `begin()` 是协商级却清空会话级的 `AUDIO_READY` 选中档，重协商后 `selected=-` | `begin()` 不再清 `sSel*`，只在 `onSessionEnd()` 清 |
+| 2 | 「AUDIO_FLOW 不再来」这个最典型卡顿完全没观测（`isRescueEcho` 拦掉，且 5 个分支全是死代码） | 删 `isRescueEcho`，`eventKind()` 补回 `STALL_NO_HEARTBEAT` / `STALL_PIPELINE` / `RESCUE` / `STATE_CLEARED` |
+| 3 | `AttemptMethods.type`（`s$d.j()`）反射了却从不使用 | 删除该字段，只保留 rate / bit / stream 三个 |
+| 4 | 注释「不依赖推断 / 交叉验证」，代码却只把推断值与实测值并列输出 | 改名 `first_inferred_resample=`，注释明确「只并列、不做自动交叉判定」 |
+| 5 | 注释「最多 3 项」与常量 8 矛盾 | 常量改名 `MAX_ATTEMPT_LOG_ITEMS`，注明仅限制日志打印条数 |
+| 6 | 选中档整串含内嵌 `=` 拼进 EVENT，字段串味；两种 EVENT 字段顺序不同 | 拆成 `selFmt/selStream/selType/selConverted`，统一 `context()` 输出布局 |
+| 7 | `sKindCount` 状态表说「每命中一种事件累加」，实际只累加 EVENT 类 | 状态表改为准确描述；ATTEMPTS / FLOW 走各自节流 |
+| 8 | `poll()` 没有 `try/catch`，与「所有 public 入口」注释不符 | 补上 |
+| 9 | `AudioRescue` 字段注释写「偶数/奇数两队列」，实现是 `% 3` 三分支；溢出后负 turn | 改注释 + 用 `Math.floorMod` 保证非负 |
+| 10 | 类注释 smali 行号 `4167/3943` 失真、「复用 outbox」措辞失真、安全承诺过度 | 改为 `4171/3947-4028`，写明三个独立队列，标注「调用点跨 dex 失败不受保护」 |
+| 11 | `inspect()` 白名单里的 `DIAG_AUDIO_` 不可达（'D' 开头进不了 inspect） | 删除该项，类注释写明「靠首字母的隐式防护，改前缀须同步」 |
+| 12 | `methodsFor()` 反射失败时每次协商都打 warn | 加一次性 `sWarned` 开关 |
+
+## 四、明确未实施 / 已知限制
+
+- **本版不含任何音频修复**：`s.smali` 的候选顺序、排序打分、AAC 位图、PCM 通路
+  `array_0` 一处未动。
+- **不能改已交付的 1000403**（同版本号重建会出现两个内容不同的 APK），历史章节的
+  「48k 重采样卡顿」措辞留到本版用顶部勘误统一更正。
+- 真机 PCM 通路下 `AUDIO_CODEC_SELECTED` / `AUDIO_PLAN_REJECTED` 0 命中，
+  `scheduler_late_max_us` 实测最大约 19ms < `LATE_US_WARN=21ms`（48k 一帧预算），
+  所以健康样本里 `STALL` 与部分 EVENT **0 命中是预期**，不代表诊断失效；
+  卡顿时应看 `dropped_frames_total` / `encoder_resets_total` 是否增长。
+- `p1.d()` 的 `AUDIO_SOURCE_CHANNEL_UNSUPPORTED` 早退不经过 `onAttempts`（该分支无
+  尝试列表）；`s.x()` 还有 `s.A()` 一个无显式调用者的静态调用点，若被反射触发会
+  只调 `begin()` 不调 `onAttempts()`。
+- 全局单例状态未按「协商实例 / 通道」绑定，`begin → onAttempts` 非原子；多通道交错时
+  ATTEMPTS 的 `seq/audioType/srcRate` 可能串台。
+- `sLastFlow` / `sLastDropped` / `sLastResets` 只在 `onSessionEnd()` 清，若重连未走正常
+  结束路径，累计基线会跨会话串台。
+- 两处 smali 触点调用点本身没有 try/catch：Java 入口内部有，但跨 dex 类解析失败
+  （NoClassDefFoundError）不受保护，与既有 HidDiag / HidFix 触点一致。
+- 每次 `onLog` 最多带出 1 条诊断，队列上限 32；短时爆发会挤掉旧诊断行。
+- `intField()` 把 long 强转 int（这些字段都是小整数）；`emitLocked()` 整行截到 320
+  字符，`raw=` 尾部可能被截断。
+- `stream` 一词两处来源不同：`ATTEMPTS` 里来自 `s$d.p()`（流类型），`selStream=`
+  来自 `AUDIO_READY` 文本，勿混读。
+- **真车验证与盒子回归均未做**：现有三份日志早于本版，没有任何 `DIAG_AUDIO_` 行，
+  ATTEMPTS 的实际输出顺序与内容无法用现有日志验证。
+
+## 五、验证
+
+- 版本闸门 `1.0.4-beta.4 -> 1000404 OK`；v3 验签；`aapt2 dump badging` 产物自检 OK。
+- 完整构建链路：`javac --release 17` → `d8` → `apktool b` → 追加 `classes2.dex`
+  → `zipalign` → `apksigner`，共三次重建（首版 / 一轮修正 / 二轮修正）均通过。
+- dexdump 回读主 dex 两处 `invoke-static`：`begin:(Ljava/lang/String;I)V` 用 `{v3, v0}`、
+  `onAttempts:(Ljava/lang/Object;)V` 用 `{v0}`，寄存器全部 ≤ v15；`classes2.dex`
+  五个公开入口签名一致。
+- `s.x()` / `p1.d()` 均无 try/catch，插入指令不改变异常处理器寄存器合并。
+- 正式版告警逻辑自检：4 个探针类均能被精确匹配，不受 `MUSIC_QUIET_ENABLED` 干扰。
+- **未做**：`adb devices` 为空，跳过安装 / `compile -m verify` / 冷启动；
+  **真车日志采集、盒子回归未做**。
+
+## 六、使用与判据
+
+1. 覆盖安装 1000404（可直接覆盖 1000403）→ 从 App 内连接原车 BMW → 播放音乐数分钟，
+   期间导航播报、切换音源、制造卡顿 → 在 App 内导出日志发回。
+2. 关注 `DIAG_AUDIO_ATTEMPTS`（实际尝试了哪几档、首档与源采样率是否一致）、
+   `DIAG_AUDIO_EVENT kind=READY`（`selFmt` / `selConverted`）、
+   `DIAG_AUDIO_FLOW_CHANGE` / `STALL`（`src/out/resample/late_us/dropped/resets`）。
+3. **判据看对应关系**：若 `selConverted=false` 且 `src==out` 却仍卡顿，则重采样不是
+   本车卡顿成因，应转查 `scheduler_late_max_us` / `dropped_frames_total` 与线程调度；
+   若 `src != out` 且卡顿同步出现，才需要评估重采样器是否有跨包相位问题
+   （参考 AuDiCar 1.0.38 `PcmResampler`，但 ColorPlay 是否有同类实现**尚未核查**）。
+4. 盒子回归：确认新增诊断没有引入断连、卡顿或音频延迟；诊断开关关闭方式是把
+   `AudioDiag.ENABLED` 置 false（正式基线不含该文件）。
+5. 诊断开启会增加日志量与少量耗电，不建议长期使用。
+
+---
+
 # ColorPlay 1.0.4-beta.3 更新日志
 
 版本：1.0.4-beta.3（versionCode 1000403）
 更新日期：2026-11-09
 基线：**1.0.4 / 1.0.4-beta.2**
 性质：**方向盘按键修复尝试版**（协议层增量，非最终修复，需真车验证 + 盒子回归）
-
-> **全局勘误（2026-11-09）**：本文件 1.0.4「一、后台自动连接（不打开 App）」、
-> 1.0.3「新增：上车自连自启动」以及历史 beta 章节，记录的是当时的实现尝试。
-> **「不打开 App 后台自动连接」经真车实测未完成，不是已交付功能**。
-> 当前请从 App 内选择车机发起连接。历史条目保留不改，以保留改动脉络。
 
 ---
 

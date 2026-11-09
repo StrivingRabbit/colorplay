@@ -163,6 +163,10 @@ public final class AudioRescue {
     /* ---- 待带出的日志 ---- */
     private static final List<String> OUTBOX = new ArrayList<String>(OUTBOX_MAX);
 
+    /** 三个诊断队列的取用轮次：0 先取 SessionGuard、1 先取 AudioDiag、
+     *  2 先取本类 OUTBOX，避免任一队列被长期饿死。 */
+    private static int outboxTurn = 0;
+
     private AudioRescue() {
     }
 
@@ -182,6 +186,11 @@ public final class AudioRescue {
            早退路径也不能漏。它的诊断走自己的队列，由本类 pollOutbox() 带出，
            不新增 smali 触点，也不挤占下面的音频救援诊断。 */
         SessionGuard.feed(ctx, line);
+        /* AudioDiag 是 classes2.dex 里挂在同一日志流上的音频档位诊断，只读、
+           只对 'A' 开头的行做解析，诊断走自己的队列由 pollOutbox() 带出。
+           放在 SessionGuard 之后、所有业务分支之前；只有长度 < 2 的无意义行
+           到不了这里。 */
+        AudioDiag.feed(line);
         if (ctx != null) {
             /* 服务实例只在变化时更新，避免每行日志都新建一次弱引用 */
             Object cur = svcRef == null ? null : svcRef.get();
@@ -245,6 +254,7 @@ public final class AudioRescue {
     /** 会话结束时由服务调用，清干净全部状态。 */
     public static synchronized void onSessionEnd() {
         SessionGuard.onSessionEnd();
+        AudioDiag.onSessionEnd();
         reset();
     }
 
@@ -254,7 +264,9 @@ public final class AudioRescue {
     private static String inspect(String line) {
         /* 自己写出去的诊断行不要再被解析，避免自激 */
         if (line.startsWith("AUDIO_RESCUE") || line.startsWith("AUDIO_FLOW_STALL")
-                || line.startsWith("AUDIO_STATE_CLEARED")) {
+                || line.startsWith("AUDIO_PIPELINE_STALL")
+                || line.startsWith("AUDIO_STATE_CLEARED")
+                || line.startsWith("AUDIO_THREAD_PRIORITY")) {
             return null;
         }
 
@@ -811,16 +823,41 @@ public final class AudioRescue {
     }
 
     private static String pollOutbox() {
-        /* SessionGuard 的诊断走自己的队列，优先取一条，再取本类原有的诊断。
-           每次 onLog 最多输出一条附加诊断，避免刷屏；两个队列互不挤占。 */
+        /* 三个独立队列按轮次各优先一次：SessionGuard（会话守护）、
+           AudioDiag（音频档位诊断）、本类原有的音频救援诊断。
+           turn 每次调用都推进，且每个分支都把另外两个队列当兜底，
+           既不会让任一队列被长期饿死，也不会因某个队列暂时为空而漏输出。
+           每次 onLog 最多输出一条附加诊断。 */
+        int turn = Math.floorMod(outboxTurn++, 3);
+        if (turn == 0) {
+            String guard = SessionGuard.poll();
+            if (guard != null) {
+                return guard;
+            }
+            String diag = AudioDiag.poll();
+            if (diag != null) {
+                return diag;
+            }
+            return OUTBOX.isEmpty() ? null : OUTBOX.remove(0);
+        }
+        if (turn == 1) {
+            String diag = AudioDiag.poll();
+            if (diag != null) {
+                return diag;
+            }
+            if (!OUTBOX.isEmpty()) {
+                return OUTBOX.remove(0);
+            }
+            return SessionGuard.poll();
+        }
+        if (!OUTBOX.isEmpty()) {
+            return OUTBOX.remove(0);
+        }
         String guard = SessionGuard.poll();
         if (guard != null) {
             return guard;
         }
-        if (OUTBOX.isEmpty()) {
-            return null;
-        }
-        return OUTBOX.remove(0);
+        return AudioDiag.poll();
     }
 
     private static void reset() {

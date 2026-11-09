@@ -48,13 +48,19 @@ fi
 # 诊断开关靠手工改 Java 常量切正式版 / beta 版，构建时把当前值打出来，
 # 并对「正式版却开着探针」直接告警，避免忘记关。
 echo "    诊断开关:"
-for f in HidDiag SessionGuard HidFix; do
+for f in HidDiag SessionGuard HidFix AudioDiag; do
   grep -nE "private static final boolean (ENABLED|MUSIC_QUIET_ENABLED)" \
     "$CP_SRC/com/colorplay/app/${f}.java" | sed "s|^|      ${f}.java:|"
 done
-if [[ "$VER" != *-beta.* ]] \
-   && grep -q "ENABLED = true" "$CP_SRC/com/colorplay/app/HidDiag.java"; then
-  echo "    [警告] 正式版 $VER 但 HidDiag.ENABLED=true，请关掉探针再发版" >&2
+if [[ "$VER" != *-beta.* ]]; then
+  for f in HidDiag SessionGuard HidFix AudioDiag; do
+    src="$CP_SRC/com/colorplay/app/${f}.java"
+    # 精确匹配 ENABLED 字段本身，别被 SessionGuard 的 MUSIC_QUIET_ENABLED 误命中。
+    if [[ -f "$src" ]] \
+       && grep -qE '^[[:space:]]*private static final boolean ENABLED = true;' "$src"; then
+      echo "    [警告] 正式版 ${VER} 但 ${f}.ENABLED=true，请关掉探针再发版" >&2
+    fi
+  done
 fi
 
 # 1) Java 补丁 -> classes2.dex

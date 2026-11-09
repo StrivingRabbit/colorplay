@@ -301,6 +301,12 @@
     .line 80
     .line 81
     :cond_4
+    # AudioDiag: v0 is the de-duplicated, <=3-item List<s$d> that i0 will
+    # actually try one by one. s.x()'s return is only the 16-item candidate
+    # pool, so the attempt list must be sampled here, not there. p1.d() has
+    # no try/catch, and v0 <= v15 (4-bit invoke field).
+    invoke-static {v0}, Lcom/colorplay/app/AudioDiag;->onAttempts(Ljava/lang/Object;)V
+
     invoke-static {v0}, Ljava/util/List;->copyOf(Ljava/util/Collection;)Ljava/util/List;
 
     .line 82

@@ -3087,6 +3087,10 @@
     .line 7
     move-object/from16 v3, p1
 
+    # AudioDiag: v3=audioType(String), v0=source rate(int); both read-only.
+    # s.x() has no try/catch, and v0/v3 are <= v15 (4-bit invoke fields).
+    invoke-static {v3, v0}, Lcom/colorplay/app/AudioDiag;->begin(Ljava/lang/String;I)V
+
     .line 8
     .line 9
     invoke-virtual {v2, v3}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z

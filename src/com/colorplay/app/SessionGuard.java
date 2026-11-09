@@ -228,6 +228,7 @@ public final class SessionGuard {
     private static boolean isDiagnosticEcho(String line) {
         return line.startsWith("HID_DIAG_")
                 || line.startsWith("HID_FIX_")
+                || line.startsWith("DIAG_AUDIO_")
                 || line.startsWith("SESSION_GUARD ")
                 || line.startsWith("AUDIO_RESCUE")
                 || line.startsWith("AUDIO_STATE_CLEARED")
