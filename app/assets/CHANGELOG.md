@@ -1,3 +1,138 @@
+# ColorPlay 1.0.4-beta.3 更新日志
+
+版本：1.0.4-beta.3（versionCode 1000403）
+更新日期：2026-11-09
+基线：**1.0.4 / 1.0.4-beta.2**
+性质：**方向盘按键修复尝试版**（协议层增量，非最终修复，需真车验证 + 盒子回归）
+
+> **全局勘误（2026-11-09）**：本文件 1.0.4「一、后台自动连接（不打开 App）」、
+> 1.0.3「新增：上车自连自启动」以及历史 beta 章节，记录的是当时的实现尝试。
+> **「不打开 App 后台自动连接」经真车实测未完成，不是已交付功能**。
+> 当前请从 App 内选择车机发起连接。历史条目保留不改，以保留改动脉络。
+
+---
+
+## 一、本版解决的四个问题
+
+1. **第 4 个 HID 设备从未被武装**。`i0.z0()` 只为 I0/J0/K0 三张「解析成功」的表
+   生成 `hidSetInputMode`；原车 `/info` 里 `hid=4`，未通过三个内置描述符解析器的
+   设备不进任何表，于是它从来没有收到过 inputMode。注意 `z0()` 日志里的 `slot`
+   是返回列表的下标，不是 `/info` 的设备编号。
+   修复：`HidFix` 在 `x0()` 遍历 `/info hidDevices` 时登记全部设备的 uuid 与描述符，
+   `z0()` 末尾按 uuid 去重补发 inputMode。**只对 `/info` 明确列出的 uuid 发，
+   不凭空造 slot。**
+2. **未知 uuid 的按键报告被静默丢弃**。`i0.s1()` 在 I0/K0/J0 三表都查不到 uuid 时
+   直接走 `TOUCH_UNKNOWN_DEVICE`，报告既不解析也不转发。修复：在丢弃之前交给
+   `HidFix` 兜底，按描述符解析 Consumer 报告并注入媒体键。只在三表全未命中时
+   触发，不存在主 dex 已转发、这里再转发一次的双击风险。
+3. **usage 映射不全**。内置 `y0.i()` 只映射 `0xB0/0xB1/0xB5/0xB6`，白名单里其余
+   usage 映射为 0（`HID_CONSUMER_UNSUPPORTED ... NO_NATIVE_CONTRACT`）。修复：
+   `HidFix` 用通用 HID short-item 描述符解析补齐 Usage Page 0x0C、Report ID /
+   Size / Count、Usage Min/Max、Input flags（Constant / Variable / Array），每个
+   Report ID 的位偏移独立起算；Array 字节按 **Usage 数组下标**解释（同类项目实测：
+   下一首 0x05 → usages[5]=0xB5），Variable 按 bit 展开。
+4. **未知设备一律回 501，车机可能停止推 report**。原实现 `J1()` 返回 null，
+   `y5` 依据返回值是否为空回 501 / 200。参考实现对未知设备只打日志、不 reject。
+   本版该分支**不再调用 `J1()`**（它会打出与实际响应矛盾的
+   `COMMAND_REJECTED` 日志），改为直接回 **200 OK + 空 body**；`y5` 只判断
+   body 是否为 null，因此空 `byte[]` 即正常应答。未知设备的诊断由
+   `HidFix.onUnknownDeviceReport()` 以 `HID_FIX_REPORT*` 单独记录。
+
+## 二、实现要点
+
+- 新增 `src/com/colorplay/app/HidFix.java`，编进 `classes2.dex`。开关：`ENABLED`
+  （总）、`FORWARD_KEYS`（单独关掉按键注入）、`EXTRA_INPUT_MODE`（补发 inputMode）。
+- `i0.smali` 新增 **5 处只读静态触点**：`x0()` 开头 `beginDevices()`、`x0()` 设备循环
+  `onDevice()`、`z0()` 末尾 `appendInputModes()`、`s1()` 入口 `bind()`、`s1()` 的
+  `TOUCH_UNKNOWN_DEVICE` 分支 `onUnknownDeviceReport()`；另有 1 处把该分支的
+  `J1()` + null 返回值替换为直接构造空 `byte[]`（200 OK）。全部复用已有寄存器、
+  不写回、不改条件分支。
+- 只注入 `y0.i()` 已确证的四个 native key（31 Play / 32 Pause / 16 Next / 15 Prev），
+  经反射调 `i0$n.m(int)`；同一按键只在「未按下→按下」边沿转发，按住连发不重复。
+- 所有 public 入口整体 `try/catch(Throwable)`，参数一律 Object，绝不向 smali
+  主链路抛异常。
+- `SessionGuard.feed()` 的诊断回灌过滤补上 `HID_FIX_` 前缀。
+- `scripts/build.sh` 的诊断开关打印覆盖 HidDiag / SessionGuard / HidFix。
+
+## 三、两轮 Review 发现并修正
+
+**第一轮：正确性缺陷**
+
+| # | 问题 | 修正 |
+|---|---|---|
+| 1 | `inject()` 里 `Method.invoke` 未捕获 checked exception | 构建期 javac 直接报错，补 `try/catch(Throwable)` 并返回 false |
+| 2 | 多个 Report ID 的设备把位偏移全局累加 | 按 reportId 分组独立起算，否则第二个 report 的字段全部错位 |
+| 3 | `0xCD` (Play/Pause) 用 31/32 交替，初值未知 | 拿不到手机播放状态，发反比不发更糟 → **只记录不注入** |
+| 4 | 只发 make report、不发 break report 的车机会让按键永远停在按下状态 | 加 500ms 释放兜底，保证同一键能连按 |
+| 5 | binding 建立前产生的诊断只进 logcat | 加 pending 队列（上限 20 条），`bind()` 时补写进 app 导出日志 |
+| 6 | uuid 在 `x0` 是 `A0()` 结果、在 `s1` 是原始 Object；「只有一个设备就猜是它」会误配 | 增加别名表精确对齐，删掉猜测分支 |
+| 7 | `0xCD` 的 toggle 状态在注入失败时也翻转 | 移到注入成功后（随后随 #3 一起移除） |
+| 8 | `log()` 重复拼 `"HID_FIX "` 前缀 | 会让 `SessionGuard` 的 `HID_FIX_` 过滤失效，去掉重复前缀 |
+| 9 | 未知设备回 501 可能让车机停推 report | 改回 200 + 空 body（本版问题 4） |
+
+**第二轮：逻辑混乱与可维护性**
+
+1. 类注释把「`z0()` 日志里的 slot」当成 `/info` 设备编号 → 改正并写明二者不同。
+2. 注释写「只转发已确证的 5 个 usage」与实现的 4 个不符 → 改为 4 个。
+3. 注释写「正式版应把 `ENABLED` 置 false」，但这是修复功能、正式版应验证后开启 →
+   改为「main 正式基线不含本文件，合入前必须真车验证 + 盒子回归」。
+4. 状态模型注释表补齐 `sAliases` / `sPending` / `sLastReportAt` / `sLogSeen`
+   的写入与清空时机。
+5. 诊断日志里 usages 用 `HashSet` 输出顺序不稳 → 改 `TreeSet`，便于逐条比对。
+6. 补齐 `EXTRA_INPUT_MODE` 的语义，明确「补发不等于给未识别设备凭空造 slot」。
+7. 未知设备分支「保留 `J1()` 计数、改回 200」自相矛盾：调用 `J1()` 会打出
+   `COMMAND_REJECTED=TOUCH_UNKNOWN_DEVICE`，让回归日志看起来仍被拒绝；且
+   `J1()` 的计数因此虚高。改为完全不调用 `J1()`，诊断统一由 `HID_FIX_REPORT*`
+   承担，注释写明 `y5` 只判 body 是否为 null（`y5.smali` 的
+   `501 Not Implemented` / `200 OK` 分支已回读确认）。
+8. 复核 `new-array v0, v0, [B` 的 dest/size 同寄存器写法在本工程已有 20+ 处
+   先例，非空数组即触发 200 分支，无 verifier 风险。
+
+## 四、明确未实施 / 未验证（避免误读为已修好）
+
+- **carrier CONTROL→EVENT 本版未改**。复核后确认：`y5` 里有一个从未被调用的
+  `l(String,String,String,byte[])`，签名与 `g(...)` 完全一致，正是 EVENT 通道的
+  POST /command 发送入口；`i0` 也持有独立的 `b0` 会话。也就是说通道**不是不存在，
+  而是没接线**。理论上的最小改动是三处：`W()` 改取 `b0`、`I0()` 的 `g` 改 `l`、
+  日志 `carrier=EVENT`；但 `d0(y5)` 硬编码只认 `a0`，必须同步放宽，否则 `W()`
+  会直接返回、连原有 CONTROL 路径都不发（HID 全灭）。
+  **本版不动的理由**：① 无真车诊断日志；② 同类项目的宝马 MGU-55 适配
+  `verified=false`，全部迁移均为推断；③ 换底层连接会同时影响已可用的盒子链路。
+  按「先让按键 uuid 落地、再单独换通道」的顺序，列为 **1.0.4-beta.4 首选**。
+- **iAP2 `0x6802` 通路未处理**：本工程车机 HID 报告走 HTTP `/command` bplist，
+  未发现该帧处理；若真车日志显示按键根本不走 `/command`，需另开一轮排查。
+- **`0xCD` Play/Pause 只记录不注入**；**iDrive 旋钮未实现**（只覆盖方向盘媒体键）。
+
+## 五、验证
+
+- 版本闸门 `1.0.4-beta.3 -> 1000403 OK`；v3 验签；包内版本自检 OK。
+- 完整构建链路通过：javac --release 17 → d8 → apktool b → zipalign → apksigner。
+- dexdump 回读：主 dex 5 处 `invoke-static` 指向 `HidFix`（35c 编码 7110/7130/7100），
+  寄存器 v14 / v13 / {v12,v11,v10} / v2 / 无参 均 ≤ v15；`classes2.dex` 五个公开
+  入口签名与调用点一一对应。
+- **未做**：`adb devices` 为空，跳过安装 / `compile -m verify` / 冷启动；
+  **真车验证与盒子回归均未做**。
+
+## 六、使用与回归判据
+
+1. 覆盖安装 1000403 → 从 App 内连接原车 BMW → **实际按方向盘键、转 iDrive 旋钮、
+   点触屏** → 导出日志。
+2. 关注 `HID_FIX_DEVICE`（描述符长度与 Consumer 字段数）、`HID_FIX_INPUT_MODE_EXTRA`
+   （补发条数）、`HID_FIX_REPORT`（usages / keys）。若出现
+   `HID_FIX_REPORT_UNMAPPED`，说明没解析出 Consumer 布局，需要原始 hex 才能继续。
+3. **判据看行为，不要只看日志**：本版起 `TOUCH_UNKNOWN_DEVICE` 分支不再调用
+   `J1`，该原因的 `COMMAND_REJECTED` 理应消失；但 `J1` 的其它调用点仍有节流
+   （前 4 次 + 每 100 次），所以 `COMMAND_REJECTED` /
+   `HID_INPUT_MODE_APPLICATION_REJECTED` **0 次不能推断没发生**；
+   `CONTROL_RESPONSE_REJECTED` 是另一类，别合并统计。若后续改走事件通道，
+   `HID_INPUT_MODE_UNCONFIRMED ... reason=TIMEOUT_OR_IO` 是**纯误报**（事件通道
+   fire-and-forget、不等应答），不能据此判定失败或回滚。真正的判据是「车机是否
+   开始推 `hidSendReport`、按键有无响应」。
+4. 盒子回归：确认补发 inputMode 后盒子仍能正常按键、无拒绝风暴、无断连。
+5. 若按键仍无响应，先看 `HID_DIAG_SEEN` 判断车机是否真的走 `/command`。
+
+---
+
 # ColorPlay 1.0.4-beta.2 更新日志
 
 版本：1.0.4-beta.2（versionCode 1000402）

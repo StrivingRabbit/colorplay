@@ -154,9 +154,9 @@ public final class SessionGuard {
         if (!ENABLED || line == null || line.length() == 0) {
             return;
         }
-        /* 诊断回灌过滤：HidDiag 走 i0$n.a -> WirelessCarPlayService$c.a -> G2
-           -> AudioRescue.onLog，它写出的 HID_DIAG_* 会回到这里。若不拦，
-           高频 HID_DIAG_SEEN 会刷新 sLastLogAt（LOG_SILENCE 永不触发）、
+        /* 诊断回灌过滤：HidDiag / HidFix 都走 i0$n.a -> WirelessCarPlayService$c.a
+           -> G2 -> AudioRescue.onLog，它们写出的 HID_DIAG_* / HID_FIX_* 会回到这里。
+           若不拦，高频 HID_DIAG_SEEN 会刷新 sLastLogAt（LOG_SILENCE 永不触发）、
            挤占环形缓冲（快照里全是自产诊断行）、并把 AUDIO_RESCUE_* 诊断
            重复计入恢复事件。SESSION_GUARD / AUDIO_* 前缀一并拦掉更保险。 */
         if (isDiagnosticEcho(line)) {
@@ -227,6 +227,7 @@ public final class SessionGuard {
 
     private static boolean isDiagnosticEcho(String line) {
         return line.startsWith("HID_DIAG_")
+                || line.startsWith("HID_FIX_")
                 || line.startsWith("SESSION_GUARD ")
                 || line.startsWith("AUDIO_RESCUE")
                 || line.startsWith("AUDIO_STATE_CLEARED")

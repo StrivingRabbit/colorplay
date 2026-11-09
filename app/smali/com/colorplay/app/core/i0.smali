@@ -16639,6 +16639,9 @@
 
     invoke-static {v14, v13}, Lcom/colorplay/app/HidDiag;->command(Ljava/lang/Object;Ljava/lang/Object;)V
 
+    # HidFix: v14 is the i0$n logger here; cache it for key injection.
+    invoke-static {v14}, Lcom/colorplay/app/HidFix;->bind(Ljava/lang/Object;)V
+
     const/16 v17, 0x0
 
     const-string v14, "type"
@@ -18174,11 +18177,21 @@
     :goto_17
     if-nez v14, :cond_3c
 
-    const-string v0, "TOUCH_UNKNOWN_DEVICE"
+    # HidFix: only reached when uuid missed I0/K0/J0, so the main dex will not
+    # forward the same key. v13 is the command/params Map, read-only.
+    invoke-static {v13}, Lcom/colorplay/app/HidFix;->onUnknownDeviceReport(Ljava/lang/Object;)V
 
-    invoke-direct {v1, v0}, Lcom/colorplay/app/core/i0;->J1(Ljava/lang/String;)[B
+    # HidFix: do NOT call J1("TOUCH_UNKNOWN_DEVICE") here. J1 returns null, and
+    # y5 turns a null body into "501 Not Implemented", which can make the head
+    # unit stop pushing hidSendReport; J1 would also emit a misleading
+    # COMMAND_REJECTED line while we are actually acknowledging the command.
+    # y5 only checks body != null, so an empty byte[] is a 200 OK + no payload,
+    # matching the reference implementation that only logs unknown devices.
+    # HidFix.onUnknownDeviceReport() above already records the throttled
+    # HID_FIX_REPORT / HID_FIX_REPORT_UNMAPPED diagnostic for regression.
+    const/4 v0, 0x0
 
-    move-result-object v0
+    new-array v0, v0, [B
 
     monitor-exit v2
     :try_end_e
@@ -23164,6 +23177,9 @@
     .line 31
     invoke-interface {v3}, Ljava/util/Map;->clear()V
 
+    # HidFix: new session, drop last session's device table and pressed-key state.
+    invoke-static {}, Lcom/colorplay/app/HidFix;->beginDevices()V
+
     .line 32
     .line 33
     .line 34
@@ -23343,6 +23359,10 @@
     .line 114
     .line 115
     move-result-object v12
+
+    # HidFix: v12=A0-normalized uuid, v11=raw uuid, v10=raw descriptor.
+    # All read-only; 4-bit register fields stay <= v15.
+    invoke-static {v12, v11, v10}, Lcom/colorplay/app/HidFix;->onDevice(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
 
     .line 116
     if-eqz v12, :cond_1
@@ -36387,6 +36407,10 @@
 
     .line 154
     :cond_2
+    # HidFix: z0() only arms I0/J0/K0; append input modes for the remaining
+    # /info hidDevices uuids. v2 is the ArrayList, no register type change.
+    invoke-static {v2}, Lcom/colorplay/app/HidFix;->appendInputModes(Ljava/lang/Object;)V
+
     invoke-static {v2}, Ljava/util/List;->copyOf(Ljava/util/Collection;)Ljava/util/List;
 
     .line 155
