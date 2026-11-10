@@ -16436,6 +16436,10 @@
 
     invoke-static {p0}, Lcom/colorplay/app/ScreenWake;->onActivity(Landroid/app/Activity;)V
 
+    # 1.0.4-beta.8: 自动连接路径绕过了 A0()，这里把「待拉起 Car+」补记到 g 上，
+    # 让 MainActivity$a.run() 里原有的自动拉起逻辑（含证书/就绪判定）继续生效。
+    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->syncPending(Landroid/app/Activity;)V
+
     invoke-static {p0}, Lcom/colorplay/app/CompanionPairing;->refresh(Landroid/app/Activity;)V
 
     invoke-static {p0}, Lcom/colorplay/app/BatteryExemption;->refresh(Landroid/app/Activity;)V

@@ -231,6 +231,7 @@ public final class SessionGuard {
                 || line.startsWith("HID_IAP2_")
                 || line.startsWith("MEDIA_ROUTE")
                 || line.startsWith("SCREEN_WAKE")
+                || line.startsWith("CARPLUS_AUTO")
                 || line.startsWith("CONNSEL_")
                 || line.startsWith("DIAG_AUDIO_")
                 || line.startsWith("SESSION_GUARD ")

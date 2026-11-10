@@ -340,6 +340,11 @@
     :goto_1
     iget-object v0, p0, Lcom/colorplay/app/MainActivity$a;->a:Lcom/colorplay/app/MainActivity;
 
+    # 1.0.4-beta.8: 诊断「自动拉起 Car+ 被哪个条件挡住」，只在状态变化时落一行。
+    invoke-static {v0}, Lcom/colorplay/app/CarPlusAuto;->tick(Landroid/app/Activity;)V
+
+    iget-object v0, p0, Lcom/colorplay/app/MainActivity$a;->a:Lcom/colorplay/app/MainActivity;
+
     .line 149
     .line 150
     invoke-static {v0}, Lcom/colorplay/app/MainActivity;->f0(Lcom/colorplay/app/MainActivity;)Z

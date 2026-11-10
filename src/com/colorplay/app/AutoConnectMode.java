@@ -457,6 +457,9 @@ public final class AutoConnectMode {
             try {
                 c.startForegroundService(it);
                 outcome = "started";
+                /* 这条启动绕过了 MainActivity.A0()（那里会把「待拉起 Car+」置位），
+                   补一次，否则会话连上后车机黑屏、用户还得在 App 里点一下。 */
+                CarPlusAuto.markPending(c, reason);
                 /* 只有真的发出去了才计时；失败（后台限制 / 权限）不占节流窗口，
                    下一次 onResume 还能立刻重试。sStarted 用来区分「从没启动过」
                    与「开机后刚过几毫秒」（elapsedRealtime 从 0 起算）。 */
