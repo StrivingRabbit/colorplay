@@ -183,6 +183,10 @@ public final class CompanionPairing {
             }
             SharedPreferences p = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             p.edit().putString(KEY_ADDR, addr).apply();
+            /* 蓝牙配对换的是蓝牙目标，不是「当前 WLAN 直连」。若不复位模式，
+               用户改选蓝牙设备后，自动连接仍会按上次的 WLAN 模式强推
+               useCurrentWifi（第一轮 Review 指出的不一致）。 */
+            AutoConnectMode.remember(activity, 0L);
             Toast.makeText(activity, "已记录车机：" + addr, Toast.LENGTH_SHORT).show();
             Log.i(TAG, "pairing saved addr=" + addr);
             // refresh() 内部已经调用 ensureObserving()，这里不再重复注册观察。

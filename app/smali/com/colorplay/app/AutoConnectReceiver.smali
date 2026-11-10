@@ -151,6 +151,14 @@
 
     move-result-object v3
 
+    # AutoConnectMode: BOOT_COMPLETED / ACL_CONNECTED used to start the service
+    # without useCurrentWifi, which always fell back to the Bluetooth waiting
+    # channel. Carry over the user's last manually selected receiver WLAN.
+    # Returns boolean (true = WLAN extra attached); v4 is free here.
+    invoke-static {p1, v3}, Lcom/colorplay/app/AutoConnectMode;->apply(Landroid/content/Context;Landroid/content/Intent;)Z
+
+    move-result v4
+
     .line 9
     # startForegroundService 可能因后台启动限制抛异常，静默吞掉
     :try_start_0

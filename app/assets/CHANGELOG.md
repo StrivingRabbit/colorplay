@@ -8,6 +8,160 @@
 > **术语勘误（2026-11-09）**：历史章节里的「48k 重采样卡顿」把三类不同问题混为
 > 一谈，且 AuDiCar 的 48→44.1 重采样漂移在 ColorPlay **未确证存在**。
 > 详见 1.0.4-beta.4 章节「一、为什么从『48k 修复』改成『音频诊断』」。
+>
+> **版本号复用说明（2026-11-10）**：`1000405 / 1.0.4-beta.5` 曾被一个**已撤销、
+> 从未提交、从未发布**的「音频会话保持守门」占用过，那份构建只存在于本机
+> `/tmp`，**官方没有发布过**。本文件里的 1.0.4-beta.5 指的是下面这一版
+> （方向盘按键 + 自动连接）。若手里有更早的 beta.5 包，请以本文件为准重新安装。
+
+---
+
+# ColorPlay 1.0.4-beta.5 更新日志
+
+版本：1.0.4-beta.5（versionCode 1000405）
+更新日期：2026-11-10
+基线：**1.0.4-beta.4**
+性质：**修复尝试版** —— 方向盘媒体键解码 + 「打开 App 自动连接」恢复上次车机 WLAN
+
+> 本版的判据来自 2026-11-10 的真车日志 `ColorPlay-log-20261110-123937.txt`
+> （3294 行 / 5 个会话）。请注意：那份日志的 `APP_BUILD` 是 **1.0.4-beta.2 /
+> 1000402**，即用户当时装的是 beta.2，**既没有 beta.3 的 HidFix，也没有
+> beta.4 的音频诊断**。因此下面的结论都是对 beta.2 行为的诊断。
+
+## 一、方向盘按键没反应、屏幕触摸有反应 —— 病根不在触摸链路
+
+真车日志给出的两条通路完全不同：
+
+| 动作 | 通路 | 日志证据 | beta.2 的实际结果 |
+|---|---|---|---|
+| 屏幕触摸 | AirPlay `/command type=hidSendReport` | `HID_DIAG_COMMAND type=hidSendReport uuid=0` → `CARPLAY_COMMAND_SCHEMA carrier=EVENT` → `HID_REPORT_RECEIVED` → `NATIVE_TOUCH_SENT` → `TOUCH_FORWARDED=1` | 正常，13 次全部转发 |
+| 方向盘按键 | iAP2 `0x6802 AccessoryHIDReport` | `HID_DIAG_COMMAND type=iAPSendMessage`（`params.data` 是完整 iAP2 帧）→ `NETWORK_IAP2_RX_6802` → `CARPLAY_RESPONSE op=COMMAND status=200` | 收到、回了 200、**没有任何按键注入** |
+
+关键点：`NETWORK_IAP2_RX_6802` 这些日志不是 native 打的，是主 dex `a3.smali`
+用 `String.format("IAP2_RX_%04X", msgId)` 动态拼的；全 smali 里**没有 0x6802 的
+业务分支**。也就是说报文到得了、也认得出消息号，就是没人处理。
+
+### 本版做了什么
+
+新增 `HidIap2.java`（编进 `classes2.dex`），在 `i0.smali` 已有的
+`HidDiag.command` 触点旁加一条只读静态调用，解析 `0x6802` 并注入媒体键：
+
+1. **帧解析**：`/command → params.data` = 完整 iAP2 link 帧。
+   `ff5a + len(2) + ctrl/seq/ack/sid + hdrChk` 是 9 字节 link 头；
+   `4040 + len(2) + msgid(2)` 是 6 字节 CSM 头；之后是 TLV 参数。
+   **param id=0 是恒定报告类型（本车恒为 `1239`），真正的 HID 报文在 param id=1。**
+   这一点与 AMCar `input/ConsumerKeys.kt` 记录一致。
+2. **位图**：`0x6800 StartHID` 在同一会话给出的 33 字节 Consumer 描述符是
+   `050c0901a101050c150025017501950409b009b109b509b68102751c95018101c0`，
+   即 4 个 1-bit Variable 字段 + 28 bit 补齐，位序固定
+   bit0=`0xB0` 播放、bit1=`0xB1` 暂停、bit2=`0xB5` 下一首、bit3=`0xB6` 上一首。
+   真车 4 帧 `04 / 00 / 08 / 00` 即「下一首按下 / 释放 / 上一首按下 / 释放」。
+3. **注入**：反射 `i0$n.m(int)`，映射沿用 `y0.i()` 已确证的四个 native key
+   （31 / 32 / 16 / 15），不凭 Usage ID 猜新键。
+4. **边沿触发**：只在 `0 → 1` 注入，长按期间车机重复发同一位图不会连发；
+   全 0 报告与 800ms 超时都归零，丢 break 也不会卡住。
+5. **诊断**：`HID_IAP2_REPORT mask= fresh= report= injected= failed= frames=`
+   写进 App 导出日志，真车可直接看出「有没有解出来、有没有注入成功」。
+
+### 同时停用了 beta.3 的 HidFix
+
+beta.3 的假设是「第 4 个 HID 设备没被 `hidSetInputMode` 武装、未知 uuid 的
+Consumer 报告被丢弃」。真车日志推翻了它：
+
+- `HID_CAPABILITIES devices=2 touch=1`、`CAPS ... knobs=0 keys=0` —— 本车只有
+  2 个 HID 设备，根本没有「第 4 个」；
+- 被三个描述符解析器拒绝的 `index=1` 是 27 字节
+  `050b0901a101050b092115002501750195018102750f95018101c0`，
+  是 Telephony / Flash 类设备，不是媒体键；
+- 触摸走 `uuid=0` 的正常链路，从未出现 `TOUCH_UNKNOWN_DEVICE`。
+
+`HidFix.ENABLED` 已置 **false**（代码与 5 处 smali 触点保留，便于回滚）。
+这样 beta.5 的真车测试只有 `HidIap2` 一条新增变量，出问题时能干净归因。
+
+## 二、「打开 App 自动连接」没连到上次手动选的车机 WLAN
+
+### 病根
+
+`MainActivity.A0(String)` 只有在内存字段 `p`（`Network.getNetworkHandle()`）非 0
+时才带 `useCurrentWifi=true + currentWifiHandle`，走「在当前车机 WLAN 查找服务」；
+否则 service 走蓝牙等待。而 `p` 只在「手动选 WLAN」回调里赋值，仅由
+`onSaveInstanceState` 在 Activity 重建时恢复，**进程冷启动后为 0**。
+两个后台入口（`AutoConnectReceiver` / `CarCompanionDeviceService`）更是只带
+`selectedBtAddress`。旧 `autoConnectCheck()` 还依赖 `c2()`（内存列表 `r.get(q)`），
+冷启动 `q=-1` 直接返回 null，检查直接落空。
+
+### 本版做了什么
+
+新增 `AutoConnectMode.java`：
+
+- `remember()` 在每次手动连接时持久化**一个布尔**「上次是不是用当前 WLAN 直连」。
+  **刻意不持久化 handle** —— `NetworkHandle` 是运行时 ID，重连或重启后会变。
+- `apply()` 给任意 `WIRELESS_START` Intent 实时补上当前 WLAN 的 handle。
+  **只接受未 validated 的 WIFI**（车机热点无互联网、特征为 `validated=false`，
+  见日志 `NATIVE_NETWORK_SNAPSHOT ... selected=[transport=WIFI,validated=false]`）。
+- `autoConnect()` 用持久化的 `selected_address` 直接启动，不再依赖内存态，
+  也不再走 `Y1()`（那条会弹「请先选择已配对的车机」对话框，自动连接不该弹 UI）。
+- 开机 `AutoConnectReceiver`、后台 `CarCompanionDeviceService`、首页手动重连
+  `Dashboard.startConnect()` 启动前都调 `apply()`。
+
+**为什么 `apply()` 不看 `auto_connect` 开关**：它决定「怎么连」，不是「要不要连」。
+`AutoConnectReceiver` 自己已读开关；若 `apply()` 再判一次，用户关掉自动连接后
+连手动重连都会退回蓝牙等待，等于惩罚手动操作。
+
+## 三、两轮 Review 修掉的问题
+
+第一轮（正确性，5 项）：
+1. `apply()` 原本会退而选 validated 的家用 WiFi。主 dex 在
+   `useCurrentWifi=true` 但绑不到车机时会 `e3("Selected current WLAN is unavailable")`
+   并 `return`，**连蓝牙回退都没有**（`WirelessCarPlayService.smali:28688-28699`）。
+   已改为只取未 validated 的 WIFI，取不到就返回 0、不改 Intent。
+2. 「上次是 WLAN 模式」与 `selected_address` 不一致：用户改用蓝牙配对后仍会强推
+   WLAN。已让 `CompanionPairing` 写地址时 `remember(ctx, 0)` 复位。
+3. 注入失败不回滚按下位，一次反射失败就把该键的 0→1 边沿永久消费。已改为只锁定
+   成功注入的位，失败下一帧重试。
+4. `autoConnect()` 绕过 `Y1()` 的同意门，且 `catch(Throwable)` 吞掉一切。
+   已补 `consentAccepted()`（`ocarplay-consent / accepted_revision / 2026-10-20-v1`，
+   与 `MainActivity.N0()` 同一份）并把 `SecurityException` 单独分类记录。
+5. `bind()` 缓存半失败绑定后永不重试（`keyMethod==null` 也会发布绑定）。已改为
+   `keyMethod` 拿不到就不发布。
+
+第二轮（逻辑一致性）：
+6. `apply()` 的开关语义错位（见上「为什么 `apply()` 不看开关」）。
+7. `HidIap2` 状态表失真：`sPressedMask` 早已不是「车机报的位图」，而是「成功注入
+   且仍按下的位」；补上三个计数器字段，并新增 `onSessionEnd()` 清场。
+8. 反射兜底：实现类真机为包私有的 `WirelessCarPlayService$c`，与补丁同包可访问，
+   但 OEM 若挪包会失败，已补 `setAccessible(true)`。
+9. `autoConnect` 日志歧义：`useCurrentWifi=false` 分不清「本来走蓝牙」还是
+   「该走 WLAN 但没取到网络」。已改为打印 `mode=wlan|bt-wait`。
+
+## 四、明确未做 / 未验证
+
+- **真车验证与盒子回归都没做**（`adb devices` 为空，只做到构建 + dex 静态回读）。
+- **iDrive 旋钮**：本车 `CAPS ... knobs=0`，车机没有声明旋钮；日志里的 4 帧
+  `0x6802` 只对应两个媒体键。旋钮需另采数据。
+- **`0xCD` 播放/暂停切换键**：同一个键在播放与暂停间 toggle，要先知道手机当前
+  播放状态才能决定发 Play 还是 Pause；拿不到状态时发反比不发更糟，仍未做。
+- **按住连发的重复抑制**只靠 800ms 释放兜底，若某车长按期间重复 make 帧间隔超过
+  它可能重复注入（本车按住约 198ms 且有 break 帧，不触发）。
+- **帧结构假设**：link 头固定 9 字节且要求 `packetLen == frame.length`。其他 OEM
+  若用别的头长或长度口径，按键帧会被静默丢弃（不崩溃）。
+- **音频**：本版不含任何音频改动。beta.4 的 `AudioDiag` 仍在，判据不变。
+- 「不打开 App 后台自动连接」**仍未完成**，见文件顶部的全局勘误。
+
+## 五、怎么验证
+
+1. 覆盖安装 1000405（可覆盖任何低版本），从 App 内连原车。
+2. 按方向盘「上一首 / 下一首 / 播放 / 暂停」，看车机是否响应。
+3. 导出日志，搜 `HID_IAP2_REPORT`：
+   - 有 `REPORT ... injected=1 note=ok` 但车机没反应 → 注入的 key 码不对，改
+     `KEY_BY_BIT` 映射；
+   - 有 `REPORT ... failed=1 note=will-retry-next-frame` → 反射没打通，看 Logcat
+     的 `inject failed`；
+   - **完全没有 `HID_IAP2_REPORT`** → 帧没解析出来（头长/长度口径不符），需要
+     提供 `HID_DIAG_COMMAND type=iAPSendMessage` 的 `data=hex(..)` 原文。
+4. 自动连接：首页手动选车机 WLAN 连一次 → 杀掉 App → 打开「打开 App 自动连接」
+   → 重开 App。日志应出现 `CONNSEL_autoConnect start ... mode=wlan handle=<非0>`，
+   且**不再**出现 `Listening for the selected paired receiver`。
 
 ---
 

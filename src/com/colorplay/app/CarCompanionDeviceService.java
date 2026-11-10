@@ -133,6 +133,9 @@ public final class CarCompanionDeviceService extends CompanionDeviceService {
                     .setClassName(this, SERVICE_CLS)
                     .setAction(ACTION_START)
                     .putExtra(EXTRA_ADDR, addr);
+            /* 与 MainActivity / AutoConnectReceiver 保持一致：若用户上次手动
+               连的是车机 WLAN，后台唤醒也沿用该模式，而不是退回蓝牙等待。 */
+            AutoConnectMode.apply(this, intent);
             startForegroundService(intent);
             Log.i(TAG, "companion wake -> startForegroundService " + addr);
         } catch (RuntimeException e) {

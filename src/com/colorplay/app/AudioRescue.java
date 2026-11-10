@@ -255,6 +255,7 @@ public final class AudioRescue {
     public static synchronized void onSessionEnd() {
         SessionGuard.onSessionEnd();
         AudioDiag.onSessionEnd();
+        HidIap2.onSessionEnd();
         reset();
     }
 

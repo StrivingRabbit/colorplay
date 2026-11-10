@@ -16642,6 +16642,11 @@
     # HidFix: v14 is the i0$n logger here; cache it for key injection.
     invoke-static {v14}, Lcom/colorplay/app/HidFix;->bind(Ljava/lang/Object;)V
 
+    # HidIap2: v13 is the parsed /command Map, v14 is the i0$n logger.
+    # Decodes iAP2 0x6802 AccessoryHIDReport carried by iAPSendMessage.
+    # Both regs are <= v15; read-only, no branch change, no register write-back.
+    invoke-static {v14, v13}, Lcom/colorplay/app/HidIap2;->onCommand(Ljava/lang/Object;Ljava/lang/Object;)V
+
     const/16 v17, 0x0
 
     const-string v14, "type"
@@ -36407,8 +36412,9 @@
 
     .line 154
     :cond_2
-    # HidFix: z0() only arms I0/J0/K0; append input modes for the remaining
-    # /info hidDevices uuids. v2 is the ArrayList, no register type change.
+    # HidFix (disabled since beta.5): kept as a no-op touchpoint so the dex does not
+    # need re-touching if HidFix.ENABLED is flipped back. appendInputModes() returns
+    # immediately while ENABLED=false; v2 is the ArrayList, no type change.
     invoke-static {v2}, Lcom/colorplay/app/HidFix;->appendInputModes(Ljava/lang/Object;)V
 
     invoke-static {v2}, Ljava/util/List;->copyOf(Ljava/util/Collection;)Ljava/util/List;

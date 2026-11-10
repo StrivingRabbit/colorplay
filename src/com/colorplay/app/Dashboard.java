@@ -706,7 +706,9 @@ public final class Dashboard {
             it.setAction("com.colorplay.app.WIRELESS_START");
             it.putExtra("selectedBtAddress", addr);
             it.putExtra("fill_display", ui.getBoolean("fill_display_" + addr, false));
-            it.putExtra("useCurrentWifi", false);
+            /* 断线自动重连沿用用户上次手动选择的连接方式；没有可用的车机
+               WLAN 时 apply() 不改 Intent，行为与修复前一致。 */
+            AutoConnectMode.apply(a, it);
             a.startForegroundService(it);
             return true;
         } catch (Throwable t) {

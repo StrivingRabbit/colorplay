@@ -13,9 +13,30 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 1.0.4-beta.3：原车 CarPlay 方向盘按键 / 旋钮的兜底修复（可整体关闭）。
+ * 1.0.4-beta.3 引入、<b>1.0.4-beta.5 起整类停用</b>（代码与 smali 触点保留，便于回滚/对照）。
  *
- * <p><b>要解决的三个已确证事实</b></p>
+ * <p><b>为什么停用（真车日志推翻了下面三个前提）</b>：2026-11-10 的真车日志
+ * （{@code ColorPlay-log-20261110-123937.txt}，1.0.4-beta.2）显示本车
+ * {@code HID_CAPABILITIES devices=2 touch=1}、{@code CAPS ... knobs=0 keys=0}，
+ * 且被三个描述符解析器拒绝的 {@code index=1} 是 27 字节
+ * {@code 050b0901a101050b092115002501750195018102750f95018101c0}
+ * （Telephony / Flash 类，不是媒体键）。真正的媒体键设备由 iAP2
+ * {@code 0x6800 StartHID} 单独声明（33 字节 Consumer 描述符），按键报告走
+ * iAP2 {@code 0x6802}，<b>完全不经过 AirPlay {@code /command hidSendReport}</b>。
+ * 所以：① 「第 4 个设备没被武装」不成立（本车只有 2 个 HID 设备）；
+ * ② 未知 uuid 的 Consumer 报告在本车不会出现（触摸走 uuid=0 正常链路）；
+ * ③ 补发 {@code hidSetInputMode} 对本车按键无效。按键解码改由 {@link HidIap2}
+ * 在 iAP2 侧完成。</p>
+ *
+ * <p>停用后本类五个 smali 触点仍在，但所有入口第一行即返回，行为与「未接入」
+ * 完全一致；这样 beta.5 的真车测试只有 {@link HidIap2} 一条新增变量，
+ * 出问题时能干净归因。</p>
+ *
+ * <hr>
+ *
+ * <p><b>以下是停用前的原始设计（历史记录，勿据此判断当前行为）</b></p>
+ *
+ * <p><b>当时假设的三个事实</b></p>
  * <ol>
  *   <li>{@code i0.z0()} 只为 I0/J0/K0 三张「解析成功」的表生成 hidSetInputMode。
  *       车机 /info 里 hid=4，其中第 4 个设备的描述符被三个内置解析器全部拒绝后
@@ -27,6 +48,7 @@ import java.util.Set;
  *   <li>内置 Consumer 解析器 {@code y0.i()} 只映射 0xB0/0xB1/0xB5/0xB6 四个 usage，
  *       白名单里其余 usage（含 0xCD Play/Pause）映射结果为 0，不会转发。</li>
  * </ol>
+ * 其中第 3 条仍然成立（{@code y0.i()} 只映射四个），但本车按键不走这条路。
  *
  * <p><b>状态模型（避免看代码时混淆）</b></p>
  * <table border="1">
@@ -48,9 +70,9 @@ import java.util.Set;
  * 转发按键，且只转发 y0.i() 已确证的 4 个 usage，避免凭字节猜按键造成误触发；
  * 同一按键只在「从未按下到按下」的边沿转发一次，按住连发不会重复。</p>
  *
- * <p><b>开关</b>：ENABLED 为总开关，FORWARD_KEYS 可单独关掉「注入按键」只保留
- * 补发 input mode 与诊断。构建脚本会打印当前值。main 正式基线不含本文件；
- * 合入正式版之前必须先在真车上验证，并做过盒子回归。</p>
+ * <p><b>开关（当前全部停用）</b>：{@code ENABLED=false} 是总开关，所有入口第一行
+ * 即返回；{@code FORWARD_KEYS} / {@code EXTRA_INPUT_MODE} 只在总开关打开时才有
+ * 意义。构建脚本会打印这三个值。main 正式基线不含本文件。</p>
  *
  * <p>本类编进 classes2.dex，由主 dex 的 i0.smali 在五处静态调用（全部只读寄存器、
  * 不写回、不改分支）：x0() 开头 / x0() 设备循环 / z0() 末尾 / s1() 入口 /
@@ -58,12 +80,25 @@ import java.util.Set;
  */
 public final class HidFix {
 
-    /** 总开关。beta 版开启；正式版必须置 false。 */
-    private static final boolean ENABLED = true;
+    /**
+     * 总开关。<b>1.0.4-beta.5 起为 false</b>：真车日志证明本车按键走 iAP2
+     * {@code 0x6802}（见 {@link HidIap2}），本类的前提不成立，整类停用以做干净
+     * 的 A/B。保留代码与 smali 触点是为了不重新改主 dex，需要回滚时改这一行即可。
+     */
+    private static final boolean ENABLED = false;
     /** 单独关掉「注入按键」，仍保留补发 input mode 与诊断输出。 */
     private static final boolean FORWARD_KEYS = true;
-    /** 只为 /info 明确列出的设备补发 input mode；不凭空造 slot。 */
-    private static final boolean EXTRA_INPUT_MODE = true;
+    /**
+     * 只为 /info 明确列出的设备补发 input mode；不凭空造 slot。
+     *
+     * <p><b>1.0.4-beta.5 起关闭</b>：2026-11-10 真车日志（beta.2）显示本车
+     * {@code /info hid=2 touch=1 knobs=0 keys=0}，被三个描述符解析器拒绝的
+     * index=1 是 27 字节 Telephony/Flash 设备，不是媒体键设备；真正的媒体键设备
+     * 由 iAP2 {@code 0x6800 StartHID} 单独声明，按键报告走 {@code 0x6802}
+     * （见 {@link HidIap2}）。给 Telephony 设备补发 hidSetInputMode 对按键无效，
+     * 还可能改变车机行为。保留代码与触点以便回滚/对照，但不再补发。</p>
+     */
+    private static final boolean EXTRA_INPUT_MODE = false;
 
     private static final String TAG = "HidFix";
     private static final int MAX_HEX = 96;

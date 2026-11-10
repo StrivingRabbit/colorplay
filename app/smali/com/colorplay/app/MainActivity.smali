@@ -407,6 +407,11 @@
     .line 73
     move-result-object p1
 
+    # AutoConnectMode: persist whether this manual start bound the current WLAN.
+    # v1/v2 still hold MainActivity.p (wide) from the iget-wide above; p0 is
+    # the Activity (Context). Read-only w.r.t. the Intent in p1.
+    invoke-static {p0, v1, v2}, Lcom/colorplay/app/AutoConnectMode;->remember(Landroid/content/Context;J)V
+
     .line 74
     invoke-virtual {p0, p1}, Landroid/content/Context;->startForegroundService(Landroid/content/Intent;)Landroid/content/ComponentName;
 
@@ -13591,64 +13596,17 @@
     return-void
 .end method
 
+# 1.0.4-beta.5: the whole check moved into AutoConnectMode.autoConnect().
+# The old implementation depended on c2() -> r.get(q), an in-memory selection
+# that is empty on a cold start, and then called Y1() which can show UI dialogs.
+# The new one uses the persisted selected_address and re-applies the last
+# manually chosen receiver WLAN mode. Kept as a one-line bridge so the
+# existing call site in onCreate/onResume stays untouched.
 .method private autoConnectCheck()V
-    .locals 3
+    .locals 1
 
-    .line 1
-    const-string v0, "wireless-ui"
+    invoke-static {p0}, Lcom/colorplay/app/AutoConnectMode;->autoConnect(Landroid/app/Activity;)V
 
-    .line 2
-    const/4 v1, 0x0
-
-    .line 3
-    invoke-virtual {p0, v0, v1}, Landroid/content/Context;->getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;
-
-    .line 4
-    move-result-object v0
-
-    .line 5
-    const-string v2, "auto_connect"
-
-    .line 6
-    invoke-interface {v0, v2, v1}, Landroid/content/SharedPreferences;->getBoolean(Ljava/lang/String;Z)Z
-
-    .line 7
-    move-result v0
-
-    .line 8
-    if-eqz v0, :cond_1
-
-    .line 9
-    invoke-static {}, Lcom/colorplay/app/WirelessCarPlayService;->L1()Z
-
-    .line 10
-    move-result v0
-
-    .line 11
-    if-eqz v0, :cond_0
-
-    .line 12
-    return-void
-
-    .line 13
-    :cond_0
-    invoke-direct {p0}, Lcom/colorplay/app/MainActivity;->c2()Ljava/lang/String;
-
-    .line 14
-    move-result-object v0
-
-    .line 15
-    if-nez v0, :cond_2
-
-    .line 16
-    :cond_1
-    return-void
-
-    .line 17
-    :cond_2
-    invoke-direct {p0}, Lcom/colorplay/app/MainActivity;->Y1()V
-
-    .line 18
     return-void
 .end method
 
