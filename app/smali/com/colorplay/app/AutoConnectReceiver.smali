@@ -166,6 +166,11 @@
     :try_end_0
     .catch Ljava/lang/RuntimeException; {:try_start_0 .. :try_end_0} :catch_0
 
+    # 1.0.4-beta.9: 这条连接是本 App 发起的（绕过 MainActivity.A0），记下
+    # 「连上后自动进 Car+」的意图。放在 startForegroundService 之后：
+    # 启动被系统拦掉时不留僵尸意图。
+    invoke-static {p1}, Lcom/colorplay/app/CarPlusAuto;->markPending(Landroid/content/Context;)V
+
     goto :cond_return
 
     :catch_0

@@ -137,6 +137,8 @@ public final class CarCompanionDeviceService extends CompanionDeviceService {
                连的是车机 WLAN，后台唤醒也沿用该模式，而不是退回蓝牙等待。 */
             AutoConnectMode.apply(this, intent);
             startForegroundService(intent);
+            /* 伴侣设备唤醒属于本 App 发起的连接，补记「连上后自动进 Car+」意图。 */
+            CarPlusAuto.markPending(this, "companion-wake");
             Log.i(TAG, "companion wake -> startForegroundService " + addr);
         } catch (RuntimeException e) {
             // 后台启动限制（ForegroundServiceStartNotAllowedException 等）：需用户打开 app。

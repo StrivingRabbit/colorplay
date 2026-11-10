@@ -710,6 +710,9 @@ public final class Dashboard {
                WLAN 时 apply() 不改 Intent，行为与修复前一致。 */
             AutoConnectMode.apply(a, it);
             a.startForegroundService(it);
+            /* 本 App 发起的重连绕过了 A0()，补记「连上后自动进 Car+」的意图；
+               放在 startForegroundService 之后，启动失败不留僵尸意图。 */
+            CarPlusAuto.markPending(a, "dashboard-reconnect");
             return true;
         } catch (Throwable t) {
             return false;

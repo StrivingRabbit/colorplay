@@ -420,6 +420,10 @@
     .line 77
     iput-boolean v3, p0, Lcom/colorplay/app/MainActivity;->g:Z
 
+    # 1.0.4-beta.9: 用户手动点了车机（这里刚置 g=true 并发启动），原生路径接管，
+    # 让补位类交出「待进 Car+」意图，避免过期时把这里刚置的 g 当成自己的回收掉。
+    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->onNativeArm(Landroid/app/Activity;)V
+
     .line 78
     .line 79
     iget-wide v0, p0, Lcom/colorplay/app/MainActivity;->p:J
@@ -3310,6 +3314,13 @@
     .line 69
     invoke-virtual {p0, v1, v2}, Landroid/content/Context;->startActivity(Landroid/content/Intent;Landroid/os/Bundle;)V
 
+    # 1.0.4-beta.9: Car+ 已经真正拉起。通知补位类收手，否则用户从 Car+ 回到 App
+    # 时「待进 Car+」的意图还活着，会被再弹一次。
+    # 钩在这里而不是 m0()：Q1() 有两个调用点（run() 里的 r0() 和「继续打开 Car+」
+    # 按钮的 U()），只有 Q1() 的 startActivity 成功之后才代表「真的弹了」；
+    # Q1() 自己还会再判一次 s1()，判不过会静默 return，那时不能算消费。
+    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->onLaunched(Landroid/app/Activity;)V
+
     .line 70
     .line 71
     .line 72
@@ -3328,6 +3339,12 @@
 
     .line 78
     :catch_0
+    # 1.0.4-beta.9: 拉起失败（startActivity 抛异常，会话马上会在这里被
+    # WIRELESS_STOP 结束）。必须放弃「待进 Car+」意图，否则下一个 800ms 会再
+    # arm、再拉起、再失败，连弹三次「连接已停止」。m0() 已经把 g 清成 false，
+    # 不放弃就等于自动重试三次。
+    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->onLaunchFailed(Landroid/app/Activity;)V
+
     new-instance v1, Landroid/content/Intent;
 
     .line 79
@@ -9153,6 +9170,11 @@
 .method private synthetic h1()V
     .locals 2
 
+    # 1.0.4-beta.9: 用户主动「断开连接」。必须同时撤掉「待进 Car+」的意图，
+    # 否则每 800ms 的补位逻辑会在下一轮把 g 重新置真 —— 用户刚点了断开，
+    # 只要服务还没停完（s1() 仍为真），Car+ 就会被立刻弹回来。
+    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->onAborted(Landroid/app/Activity;)V
+
     .line 1
     const/4 v0, 0x0
 
@@ -12035,6 +12057,10 @@
 
 .method private synthetic r1()V
     .locals 1
+
+    # 1.0.4-beta.9: 用户「不同意并退出」。同 h1()，撤掉「待进 Car+」意图，
+    # 别让已经退出的界面再被拉起一次。
+    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->onAborted(Landroid/app/Activity;)V
 
     .line 1
     const/4 v0, 0x0
@@ -16435,10 +16461,6 @@
     invoke-super {p0}, Landroid/app/Activity;->onResume()V
 
     invoke-static {p0}, Lcom/colorplay/app/ScreenWake;->onActivity(Landroid/app/Activity;)V
-
-    # 1.0.4-beta.8: 自动连接路径绕过了 A0()，这里把「待拉起 Car+」补记到 g 上，
-    # 让 MainActivity$a.run() 里原有的自动拉起逻辑（含证书/就绪判定）继续生效。
-    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->syncPending(Landroid/app/Activity;)V
 
     invoke-static {p0}, Lcom/colorplay/app/CompanionPairing;->refresh(Landroid/app/Activity;)V
 

@@ -14,16 +14,29 @@ import java.lang.reflect.Method;
  * <p>背景：主 dex 的 {@code MainActivity$a.run()}（每 800ms 跑一次）里本来就有一段
  * 自动拉起 {@code com.oplus.ocar.CarlifeActivity} 的代码，但它的前置条件是
  * {@code MainActivity.g == true}。这个 {@code g} 只在 {@code A0(String)}
- * （用户在车机列表里点某一台）里被置位，而 1.0.4 起的自动连接走的是
- * {@code AutoConnectMode} 直接 {@code startForegroundService}，绕过了 {@code A0}，
- * 于是 {@code g} 永远是 false：会话连上了，车机黑屏，用户得在 App 里再点一下
- * 才把 Car+ 拉起来。</p>
+ * （用户在车机列表里点某一台）里被置位，而 1.0.4 起的自动连接绕过了 {@code A0}，
+ * 于是 {@code g} 永远是 false：会话连上了，车机黑屏，用户得在 App 里再点一下。</p>
  *
- * <p>这里只做一件事：把「这是本 App 主动发起的连接」这一意图补记到 {@code g} 上，
- * 拉起仍然由原来的代码做（它已经处理好 {@code f}（证书待处理）、{@code s1()}
- * （画面就绪）、拉起后置 {@code g=false} 防重复拉起等细节）。</p>
+ * <p>本类只守这个意图，拉起仍由原生代码做（它已经处理好证书待处理 {@code f}、
+ * 画面就绪 {@code s1()}、拉起前清 {@code g} 防重复等细节）。生命周期：</p>
+ * <ul>
+ *   <li>{@link #markPending} —— 记下「这次连接是本 App 发起的」。只有真正发出
+ *       {@code startForegroundService} 之后才调，避免留下僵尸意图。</li>
+ *   <li>{@link #tick} —— 意图存活期间<b>幂等补 arm</b>：保证 {@code g == true}。
+ *       不是一次性置位——{@code g} 会被同进程的 {@code j2()}（证书未信任时）
+ *       清成 false，只写一次会在那种场景下静默失效。</li>
+ *   <li>{@link #onLaunched} —— {@code Q1()} 里 {@code startActivity} 返回后回调：
+ *       Car+ 真弹出去了，无条件收手并清 {@code g}。</li>
+ *   <li>{@link #onLaunchFailed} —— {@code Q1()} 的 catch 里回调：拉起失败、会话已被
+ *       停止，放弃意图（否则下一个 tick 会再 arm、再失败，连炸三次）。</li>
+ *   <li>{@link #onAborted} —— 用户主动断开 / 不同意退出：撤掉意图并进入否决窗口，
+ *       连后台自动重连发起的 {@code markPending} 也一并挡掉。</li>
+ *   <li>{@link #onNativeArm} —— 用户手动点了车机（{@code A0()}）：原生自己会拉起，
+ *       本类让位。</li>
+ * </ul>
  *
- * <p>{@code g} 是混淆后的私有字段名，反射取不到时只记一行日志、完全不改变行为。</p>
+ * <p>{@code g}/{@code f} 是混淆后的私有字段名，反射取不到时只记一行日志、
+ * 完全退回改动前的行为。</p>
  */
 public final class CarPlusAuto {
 
@@ -31,23 +44,60 @@ public final class CarPlusAuto {
     private static final String LOG_PREFIX = "CARPLUS_AUTO ";
 
     /**
-     * pending 的有效期。开机自连这类「App 不在前台时发起的连接」要等到用户下次
+     * 意图有效期。开机自连、伴侣设备唤醒这类「用户不在 App 里」的连接要等他下次
      * 打开 App 才消费；超过这个时间就不再把用户直接弹进 Car+（他可能只是想改设置）。
      */
     private static final long PENDING_TTL_MS = 600_000L;
 
-    private static volatile boolean sPending;
-    private static volatile long sPendingAt;
+    /**
+     * 用户主动断开后的否决窗口。Dashboard 的自动重连（默认开）会在服务停掉后
+     * 重新发 {@code WIRELESS_START} 并 {@code markPending}；没有这个窗口，
+     * 用户点了「断开」，两三秒后 Car+ 又自己弹回来。
+     */
+    private static final long VETO_MS = 20_000L;
+
+    /**
+     * 同一个 Activity 实例上的补 arm 次数上限。正常只会 1 次（首次置位），
+     * 证书流程清过一次则 2 次。超过说明有未知路径在反复清 {@code g}，
+     * 这时宁可退回「要手动点一下」，也不能变成「每次回到 App 都被弹进 Car+」。
+     * 按实例计数：Activity 重建（旋屏 / 自动深色开关触发 recreate）不消耗额度。
+     */
+    private static final int MAX_ARM_PER_ACTIVITY = 3;
+
+    /** {@code sArmInstance} 的「还没绑过实例」哨兵（不用 0，避免撞上 identityHashCode）。 */
+    private static final int NO_INSTANCE = -1;
+
+    /**
+     * 状态锁。{@link #markPending} 可能在后台线程（等 WLAN 线程、binder 线程）调，
+     * {@link #tick} 在主线程调，这几个字段是一个整体语义，必须一起读写。
+     * 锁内只做内存读写，不碰文件、不调 log。
+     */
+    private static final Object LOCK = new Object();
+
+    /** 意图是否存活。 */
+    private static boolean sWant;
+    /** 意图产生时刻，用 {@code elapsedRealtime()} 计，墙钟回拨不影响有效期。 */
+    private static long sWantAt;
+    /** {@code g} 是不是本类置的：只有自己置的才允许在过期时回收。 */
+    private static boolean sOwned;
+    /** 当前实例上已补 arm 的次数。 */
+    private static int sArmCount;
+    /** 计数所绑定的 Activity 实例（{@code identityHashCode}）。 */
+    private static int sArmInstance = NO_INSTANCE;
+    /** 用户否决窗口的起点；0 表示没有否决。 */
+    private static long sVetoAt;
 
     /** 反射缓存：{@code MainActivity.g}（待拉起）、{@code MainActivity.f}（暂缓拉起）。 */
     private static volatile Field sFieldG;
     private static volatile Field sFieldF;
     private static volatile boolean sFieldLookupDone;
+    private static volatile String sFieldError = "";
 
-    /** 反射缓存：{@code WirelessCarPlayService.s1()}（画面就绪）。 */
+    /** 反射缓存：{@code WirelessCarPlayService.s1()}（会话 + 画面就绪）。 */
     private static volatile Method sReadyMethod;
     private static volatile boolean sReadyLookupDone;
 
+    /** 反射缓存：{@code c0.g(Context,String)} 把诊断写进 App 导出日志。 */
     private static volatile Method sLogMethod;
     private static volatile boolean sLogLookupDone;
 
@@ -57,77 +107,178 @@ public final class CarPlusAuto {
     private CarPlusAuto() {
     }
 
+    /** 供只关心「记一笔」的调用点使用（开机广播 / ACL 连接）。 */
+    public static void markPending(Context c) {
+        markPending(c, "receiver");
+    }
+
     /**
-     * 记下「这次连接是本 App 发起的」。由 {@code AutoConnectMode.start()} 在
-     * {@code startForegroundService} 真正返回成功之后调用。
+     * 记下「这次连接是本 App 发起的」。
+     *
+     * <p>四个调用点都在 {@code startForegroundService} 成功之后：{@code AutoConnectMode.start()}
+     * （自动连接）、{@code AutoConnectReceiver}（开机 / ACL 连接）、
+     * {@code Dashboard}（断线重连）、{@code CarCompanionDeviceService}（伴侣唤醒）。
+     * 它们全部绕过了 {@code MainActivity.A0()}，所以都要补记。</p>
+     *
+     * <p>否决窗口内直接忽略：用户刚点过「断开」，自动重连不该把他再弹进 Car+。</p>
      */
     public static void markPending(Context c, String reason) {
-        sPending = true;
-        sPendingAt = SystemClock.elapsedRealtime();
-        log(c, "mark reason=" + reason);
+        boolean vetoed;
+        synchronized (LOCK) {
+            long now = SystemClock.elapsedRealtime();
+            vetoed = sVetoAt != 0L && now - sVetoAt < VETO_MS;
+            if (!vetoed) {
+                sWant = true;
+                sWantAt = now;
+                /* 不重置 sOwned：上一轮 arm 置的 g 若还在，那它仍然是「我们的」，
+                   下一次 arm 不能把它误判成「用户点车机置的」而丢掉新意图。
+                   sArmCount 归零是给这次新意图一份新额度。 */
+                sArmCount = 0;
+                sArmInstance = NO_INSTANCE;
+            }
+        }
+        if (vetoed) {
+            log(c, "mark vetoed (user just disconnected) reason=" + reason);
+        } else {
+            log(c, "mark reason=" + reason);
+        }
     }
 
     /**
-     * 在 {@code MainActivity.onResume()} 调用：把待拉起意图落到 {@code g} 上。
+     * Car+ 已经真正拉起（{@code MainActivity.Q1()} 里 {@code startActivity} 返回后回调）。
      *
-     * <p>只落一次（落成功即清 pending），所以 Car+ 拉起后用户返回 App 不会被
-     * 再次弹回去。</p>
+     * <p>钩在 {@code Q1()} 而不是 {@code m0()}：{@code Q1()} 有两个调用点
+     * （{@code run()} 里的 {@code r0()} 与「继续打开 Car+」按钮的 {@code U()}），
+     * 且它自己还会再判一次 {@code s1()}，判不过会静默 return——那一刻不算消费。</p>
+     *
+     * <p>{@code g} 在这里<b>无条件</b>清：Car+ 已经弹出来了，「待拉起」就不该再挂着。
+     * 原生只有 {@code m0()} 会清它，走 {@code U()} 按钮进来的那条会一直留着，
+     * 用户从 Car+ 返回就又被拉起一次。</p>
      */
-    public static void syncPending(Activity a) {
+    public static void onLaunched(Activity a) {
         if (a == null) {
             return;
         }
-        try {
-            if (!sPending) {
-                return;
+        boolean ours;
+        synchronized (LOCK) {
+            ours = sWant;
+            sWant = false;
+            sOwned = false;
+            sVetoAt = 0L;
+        }
+        Field g = fieldG(a);
+        if (g != null) {
+            try {
+                if (g.getBoolean(a)) {
+                    g.setBoolean(a, false);
+                }
+            } catch (Throwable ignored) {
+                /* 清不掉只是多弹一次，别抛给调用方（它在 Q1 的 try 块里） */
             }
-            if (SystemClock.elapsedRealtime() - sPendingAt > PENDING_TTL_MS) {
-                sPending = false;
-                log(a, "pending expired after " + PENDING_TTL_MS + "ms");
-                return;
-            }
-            Field g = fieldG(a);
-            if (g == null) {
-                sPending = false;
-                log(a, "pending dropped: field g not found");
-                return;
-            }
-            if (g.getBoolean(a)) {
-                /* 已经置位（用户手动点过车机），不用重复。 */
-                sPending = false;
-                return;
-            }
-            g.setBoolean(a, true);
-            sPending = false;
-            log(a, "armed pending-open (auto-connect will open Car+ when ready)");
-        } catch (Throwable t) {
-            sPending = false;
-            log(a, "sync failed " + t.getClass().getSimpleName());
+        }
+        if (ours) {
+            log(a, "consumed by native open");
         }
     }
 
     /**
-     * 每 800ms 一次的诊断：只在「就绪 / 待拉起 / 暂缓」三者变化时写一行，
-     * 用于事后判断自动拉起到底被哪一个条件挡住。
+     * 拉起失败（{@code Q1()} 的 catch：{@code startActivity} 抛异常，会话已被
+     * {@code WIRELESS_STOP} 结束）。
+     *
+     * <p>必须放弃意图：{@code m0()} 已经把 {@code g} 清成 false，不放弃的话下一个
+     * tick 会再 arm、再拉起、再失败、再弹一次「连接已停止」，连炸三次。</p>
      */
-    public static void tick(Activity a) {
+    public static void onLaunchFailed(Activity a) {
+        boolean ours;
+        synchronized (LOCK) {
+            ours = sWant;
+            sWant = false;
+            sOwned = false;
+            sVetoAt = SystemClock.elapsedRealtime();
+        }
+        if (ours) {
+            log(a, "launch failed; pending dropped");
+        }
+    }
+
+    /**
+     * 用户主动中断（{@code MainActivity.h1()} 断开连接 / {@code r1()} 不同意并退出）。
+     *
+     * <p>必须撤掉意图：这两个方法自己把 {@code g} 清了，若不撤，下一个 800ms
+     * 补 arm 会把它重新置真——用户刚点「断开」，只要服务还没停完（{@code s1()} 仍真），
+     * Car+ 就会被立刻弹回来。同时开否决窗口，挡掉随后自动重连发起的意图。</p>
+     */
+    public static void onAborted(Activity a) {
         if (a == null) {
             return;
         }
-        try {
-            /* 顺序很重要：onResume 先跑、自动连接后发，markPending 可能落在
-               syncPending 之后；这里每 800ms 补一次，保证 g 在同一个 tick 内就位，
-               下面主 dex 里的拉起判断立刻能看到它。 */
-            syncPending(a);
+        boolean ours;
+        boolean owned;
+        synchronized (LOCK) {
+            ours = sWant;
+            owned = sOwned;
+            sWant = false;
+            sOwned = false;
+            sVetoAt = SystemClock.elapsedRealtime();
+        }
+        /* 自己置的 g 自己清：不依赖调用方（它也会清，重复清是幂等 no-op）。 */
+        if (owned) {
             Field g = fieldG(a);
-            Field f = fieldF(a);
-            if (g == null || f == null) {
-                return;
+            if (g != null) {
+                try {
+                    g.setBoolean(a, false);
+                } catch (Throwable ignored) {
+                    /* 调用方随后会清，失败无害 */
+                }
             }
+        }
+        if (ours) {
+            log(a, "aborted by user");
+        }
+    }
+
+    /**
+     * 用户手动点了车机列表（{@code MainActivity.A0()}，它自己会置 {@code g} 并发启动）。
+     *
+     * <p>原生路径接管，本类让位：否则补 arm 会把「这次连接是本类意图」的判断搞混，
+     * 过期时还可能把用户刚置的 {@code g} 当成自己的回收掉。</p>
+     */
+    public static void onNativeArm(Activity a) {
+        boolean ours;
+        synchronized (LOCK) {
+            ours = sWant;
+            sWant = false;
+            sOwned = false;
+            sVetoAt = 0L;
+        }
+        if (ours) {
+            log(a, "native arm (device picked by user); pending dropped");
+        }
+    }
+
+    /** 每 800ms 一次（{@code MainActivity$a.run()}）：先补 arm，再按状态变化写诊断行。 */
+    public static void tick(Activity a) {
+        if (a == null || a.isFinishing()) {
+            return;
+        }
+        arm(a);
+        Field g = fieldG(a);
+        Field f = fieldF(a);
+        if (g == null || f == null) {
+            return;
+        }
+        try {
             boolean pendingOpen = g.getBoolean(a);
             boolean onHold = f.getBoolean(a);
             boolean ready = isReady();
-            String state = "ready=" + ready + " pending=" + pendingOpen + " hold=" + onHold;
+            boolean want;
+            boolean owned;
+            synchronized (LOCK) {
+                want = sWant;
+                owned = sOwned;
+            }
+            String state = "ready=" + ready + " pending=" + pendingOpen + " hold=" + onHold
+                    + " want=" + want + " owned=" + owned;
             if (state.equals(sLastState)) {
                 return;
             }
@@ -136,6 +287,81 @@ public final class CarPlusAuto {
         } catch (Throwable ignored) {
             /* 纯诊断，失败不影响业务 */
         }
+    }
+
+    /**
+     * 幂等补 arm：意图存活 → 保证 {@code g == true}。
+     *
+     * <p>六条退出分支，都是「不改行为」的降级：过期、字段取不到、证书流程占着
+     * （{@code f == true}，此时 {@code j2()} 已主动把 {@code g} 清掉表示「先别弹」）、
+     * 别人已经置位（用户点车机 / Activity 重建从 Bundle 恢复）、补 arm 次数超限、
+     * 反射异常。</p>
+     */
+    private static void arm(Activity a) {
+        /* 反射先做掉，别在锁里做（首次要走 getDeclaredField + setAccessible）。 */
+        Field g = fieldG(a);
+        Field f = fieldF(a);
+        String msg = null;
+        synchronized (LOCK) {
+            if (!sWant) {
+                return;
+            }
+            if (g == null || f == null) {
+                sWant = false;
+                sOwned = false;
+                msg = "pending dropped: field not found (" + sFieldError + ")";
+            } else {
+                try {
+                    long age = SystemClock.elapsedRealtime() - sWantAt;
+                    if (age > PENDING_TTL_MS) {
+                        boolean release = sOwned;
+                        sWant = false;
+                        sOwned = false;
+                        /* 只回收自己置的那一位：用户点车机置的 g 已由 onNativeArm 让位。 */
+                        if (release && g.getBoolean(a)) {
+                            g.setBoolean(a, false);
+                        }
+                        msg = "expired after " + age + "ms" + (release ? " (released g)" : "");
+                    } else if (f.getBoolean(a)) {
+                        /* 证书待用户确认：j2() 刚把 g 清成 false 就是为了先别弹，
+                           这里不能反着来，等他确认完（f 变 false）再补。 */
+                        msg = null;
+                    } else if (g.getBoolean(a)) {
+                        msg = sOwned
+                                ? "kept: already armed by us count=" + sArmCount + " age=" + age + "ms"
+                                : dropLocked("already armed by native path; pending dropped");
+                    } else {
+                        int inst = System.identityHashCode(a);
+                        if (inst != sArmInstance) {
+                            /* 换了 Activity 实例（重建）：额度重新算，别被重建烧光。 */
+                            sArmInstance = inst;
+                            sArmCount = 0;
+                        }
+                        if (sArmCount >= MAX_ARM_PER_ACTIVITY) {
+                            msg = dropLocked("re-arm cap " + MAX_ARM_PER_ACTIVITY + " reached");
+                        } else {
+                            g.setBoolean(a, true);
+                            sOwned = true;
+                            sArmCount++;
+                            msg = "armed open-intent count=" + sArmCount + " age=" + age + "ms";
+                        }
+                    }
+                } catch (Throwable t) {
+                    msg = dropLocked("arm failed " + t.getClass().getSimpleName());
+                }
+            }
+        }
+        /* 日志在锁外：c0.g 是同步文件追加，别占着 LOCK 挡住后台线程的 markPending。 */
+        if (msg != null) {
+            log(a, msg);
+        }
+    }
+
+    /** 锁内使用：放弃意图并返回要落盘的说明。 */
+    private static String dropLocked(String why) {
+        sWant = false;
+        sOwned = false;
+        return why;
     }
 
     /** 反射 {@code WirelessCarPlayService.s1()}：连接 + 画面都就绪。 */
@@ -159,44 +385,46 @@ public final class CarPlusAuto {
     }
 
     private static Field fieldG(Activity a) {
-        return declared(a, "g", true);
+        return declared(a, true);
     }
 
     private static Field fieldF(Activity a) {
-        return declared(a, "f", false);
+        return declared(a, false);
     }
 
     /**
      * 取本 Activity 实例上的混淆字段。
      *
-     * @param primary {@code true} 表示取 {@code g}（待拉起）；缓存时分别记，
-     *                取不到就返回 {@code null}，调用方按「能力缺失」处理
+     * <p>{@code g} / {@code f} 一起查、一起缓存（两者都成功才发布），
+     * tick 每 800ms 一次，查不到也缓存失败态（字段名不会在运行中变），
+     * 别每次重抛一遍 {@code NoSuchFieldException}。</p>
+     *
+     * @param primary {@code true} 取 {@code g}（待拉起），{@code false} 取 {@code f}（暂缓）
      */
-    private static Field declared(Activity a, String name, boolean primary) {
-        if (sFieldG != null && sFieldF != null) {
-            return primary ? sFieldG : sFieldF;
+    private static Field declared(Activity a, boolean primary) {
+        Field g = sFieldG;
+        Field f = sFieldF;
+        if (g != null && f != null) {
+            return primary ? g : f;
         }
         if (sFieldLookupDone) {
-            /* 查过且失败：不再每次 tick 都重抛一遍 NoSuchFieldException。 */
             return null;
         }
         try {
-            /* g / f 一起查、一起缓存，tick 每 800ms 一次，别重复解析。 */
             Class<?> cls = a.getClass();
-            Field g = cls.getDeclaredField("g");
-            g.setAccessible(true);
-            Field f = cls.getDeclaredField("f");
-            f.setAccessible(true);
-            sFieldF = f;
-            sFieldG = g;
-            return primary ? g : f;
-        } catch (Throwable t) {
-            sFieldG = null;
-            sFieldF = null;
-            log(a, "field lookup failed " + t.getClass().getSimpleName());
-            return null;
-        } finally {
+            Field ng = cls.getDeclaredField("g");
+            ng.setAccessible(true);
+            Field nf = cls.getDeclaredField("f");
+            nf.setAccessible(true);
+            /* 两个都拿到才发布，别让另一个线程看到「一半」的缓存。 */
+            sFieldG = ng;
+            sFieldF = nf;
             sFieldLookupDone = true;
+            return primary ? ng : nf;
+        } catch (Throwable t) {
+            sFieldError = t.getClass().getSimpleName();
+            sFieldLookupDone = true;
+            return null;
         }
     }
 

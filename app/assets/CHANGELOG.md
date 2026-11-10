@@ -16,6 +16,90 @@
 
 ---
 
+# ColorPlay 1.0.4-beta.9 更新日志
+
+版本：1.0.4-beta.9（versionCode 1000409）
+更新日期：2026-11-10
+基线：**1.0.4-beta.8**（自动连接后自动拉起 Car+）
+性质：**对 beta.8 自动拉起逻辑的两轮复盘修正**。纯逻辑，不加新功能。
+
+## 一、beta.8 留下的问题（两轮复盘，共六处）
+
+1. **只写一次会被无声抹掉。** `MainActivity.j2()`（证书待用户确认）在同一个 800ms
+   循环里比拉起判断更早跑，一旦发现证书未信任就 `f = true; g = false` —— 把刚置上的
+   `g` 清掉并要求「先别弹」。beta.8 只补一次，于是这个场景下静默失效，又回到要手点。
+2. **`g` 没有有效期。** beta.8 的 10 分钟只清内存里的意图标记，`g` 仍是 true，
+   之后任意一次会话都会被自动拉起。
+3. **没有「已经弹过」的权威信号。** 靠「只消费一次」防重复，一旦第一次置位被抹掉就
+   没法安全补第二次；若放开补写，用户从 Car+ 回到 App 又会被反复弹回去。
+4. **说明与实现不符。** 开机广播 / 伴侣设备唤醒 / 面板重连走的是 `apply()`，
+   不经过 `start()`，beta.8 章节却写着「开机自连同样会补记」。本版补齐。
+5. **漏了一个拉起入口。** `Q1()` 除了 `run()` 里的 `r0()`，还有「继续打开 Car+」
+   按钮的 `U()` 直接调它，不走 `m0()`。钩在 `m0()` 的话，用户手点这个按钮进 Car+
+   再返回，意图还活着，会被系统再弹一次。
+6. **会被用户自己的操作撤销。** 用户点「断开连接」（`h1()`）会清 `g`，但补 arm 在
+   800ms 后就把它重新置真——服务还没停完时 `s1()` 仍为真，Car+ 立刻被弹回来。
+
+## 二、本版怎么改
+
+- **幂等补 arm**：意图存活期间，每 800ms 的检查都保证 `g == true`，被 `j2()` 清掉会自动补回；
+  `f`（证书暂缓）为真时**不碰** `g`，尊重原逻辑的「先别弹」。
+- **精确收手（钩在 `Q1()`）**：`Q1()` 的 `startActivity` 返回后才算「真的弹了」。`Q1()` 有两个
+  调用点——`run()` 里的 `r0()` 和「继续打开 Car+」按钮的 `U()`——只有一个钩子才能都覆盖；
+  而且 `Q1()` 自己还会再判一次 `s1()`，判不过会静默返回，那一刻不能算消费。
+  成功后**无条件**清 `g`（`U()` 路径原生不清，不清就会返回再弹一次）。
+- **拉起失败要收手**：`Q1()` 的 catch 里放弃意图。否则 `m0()` 已清 `g`，下一个 800ms 会再
+  arm、再拉起、再失败，连弹三次「连接已停止」。
+- **用户中断要点**：`h1()`（断开连接）与 `r1()`（不同意并退出）会撤掉意图，并进入 **20 秒
+  否决窗口**——面板的「断线自动重连」会在服务停掉后重新发启动请求，没有这个窗口，
+  用户点了断开、两三秒后 Car+ 又自己弹回来。
+- **用户手动点车机要让位**：`A0()` 里通知补位类退出，免得过期时把用户刚置的 `g` 当成
+  自己的回收掉（那会导致手动连接反而不自动进 Car+）。
+- **过期回收**：意图 10 分钟过期时只回收**本类自己置的** `g`。
+- **护栏**：同一 Activity 实例上补 arm 最多 3 次，超出即放弃并落日志。按实例计数——
+  旋屏 / 切「自动深色」（会 `recreate()`）不消耗额度，不会被重建烧光。
+- **线程安全**：状态字段用一把锁整体读写（`markPending` 可能来自后台线程），
+  **锁内不落盘、不做反射**。
+- **不留僵尸意图**：`markPending` 只在 `startForegroundService` 真正返回后调用
+  （自动连接 / 开机广播 / ACL 连接 / 面板重连 / 伴侣唤醒四处），启动被系统拦掉时不留痕。
+
+## 三、诊断变化
+
+| 日志 | 含义 |
+|---|---|
+| `CARPLUS_AUTO mark reason=<来源>` | 本 App 发起了连接，等待拉起 Car+ |
+| `CARPLUS_AUTO armed open-intent count=N age=Xms` | 意图已落到 `g` 上（第 N 次，含补写） |
+| `CARPLUS_AUTO consumed by native open` | Car+ 已真正拉起，收手 |
+| `CARPLUS_AUTO aborted by user` | 用户断开 / 退出，撤掉意图 |
+| `CARPLUS_AUTO launch failed; pending dropped` | 拉起抛异常（会话已被停止），不再重试 |
+| `CARPLUS_AUTO native arm (device picked by user); pending dropped` | 用户手动点了车机，原生接管 |
+| `CARPLUS_AUTO mark vetoed (user just disconnected)` | 断开后 20 秒内自动重连发起的意图被挡掉 |
+| `CARPLUS_AUTO kept: already armed by us count=N` | 补 arm 时 `g` 已经是本类置的，无需重写 |
+| `CARPLUS_AUTO state ready= pending= hold= want= owned=` | 五条件现状 |
+| `CARPLUS_AUTO expired ... (released g)` | 意图超时，且回收了自己置的 `g` |
+| `CARPLUS_AUTO already armed by native path; pending dropped` | 用户已手动点过车机，意图多余 |
+| `CARPLUS_AUTO re-arm cap 3 reached` | 补写达上限，放弃（异常才出现） |
+
+## 四、判读顺序
+
+正常一次自动连接：`mark` → `armed open-intent count=1` → `state ready=true pending=true
+hold=false` → `consumed by native open`。
+
+- 停在 `state ready=false`：原生投影没就绪，与本类无关。
+- `hold=true`：证书待确认，App 会弹信任对话框，确认后自动继续。
+- 只有 `mark` 没有 `armed`：`g`/`f` 字段名取不到（`field lookup failed`），能力降级。
+
+## 五、已知限制
+
+- **断开后 20 秒之外**：面板的「断线自动重连」间隔是 30 秒、最多 3 次。第 2、3 次重连成功时
+  仍会自动进 Car+。要彻底修，得让服务在用户主动停止时把原因写成 `STOPPED BY USER`
+  （面板的 `isBroken()` 认这个串），那属于原生逻辑改动，本版不动。
+- **进程被杀**：意图是本进程的静态标记，进程被系统回收后丢失，会退回「要手动点一下」，
+  不会误弹。
+- **本版仍未做真车与盒子回归**。
+
+---
+
 # ColorPlay 1.0.4-beta.8 更新日志
 
 版本：1.0.4-beta.8（versionCode 1000408）

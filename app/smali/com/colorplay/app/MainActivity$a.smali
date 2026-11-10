@@ -340,10 +340,9 @@
     :goto_1
     iget-object v0, p0, Lcom/colorplay/app/MainActivity$a;->a:Lcom/colorplay/app/MainActivity;
 
-    # 1.0.4-beta.8: 诊断「自动拉起 Car+ 被哪个条件挡住」，只在状态变化时落一行。
+    # 1.0.4-beta.9: 幂等补 arm「待进 Car+」意图（不是一次性置位），并诊断它被
+    # 哪个条件挡住。invoke-static 不回写调用方寄存器，所以下面不必重新 iget v0。
     invoke-static {v0}, Lcom/colorplay/app/CarPlusAuto;->tick(Landroid/app/Activity;)V
-
-    iget-object v0, p0, Lcom/colorplay/app/MainActivity$a;->a:Lcom/colorplay/app/MainActivity;
 
     .line 149
     .line 150
