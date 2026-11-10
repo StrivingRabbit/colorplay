@@ -229,6 +229,8 @@ public final class SessionGuard {
         return line.startsWith("HID_DIAG_")
                 || line.startsWith("HID_FIX_")
                 || line.startsWith("HID_IAP2_")
+                || line.startsWith("MEDIA_ROUTE")
+                || line.startsWith("SCREEN_WAKE")
                 || line.startsWith("CONNSEL_")
                 || line.startsWith("DIAG_AUDIO_")
                 || line.startsWith("SESSION_GUARD ")

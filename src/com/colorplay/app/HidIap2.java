@@ -309,6 +309,13 @@ public final class HidIap2 {
 
     /** 反射调 {@code i0$n.m(int)}；实际实现在 W$c → t4.l(int) → 0x68008 消息。 */
     private static boolean inject(int key) {
+        /* 先让 MediaKeyRouter 试一次「投给前台 App」：人在抖音里按上下曲就切视频，
+           不再被还在后台放歌的酷狗吃掉。它拿不到通知使用权 / 使用情况访问时返回
+           false，这里照旧走原生通路，行为与 beta.6 完全一致；成功时则不重复注入，
+           避免同一条按键被两个 App 各吃一遍。 */
+        if (MediaKeyRouter.route(key)) {
+            return true;
+        }
         try {
             Binding b = sBinding;
             if (b == null || b.keyMethod == null) {

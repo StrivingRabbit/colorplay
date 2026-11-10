@@ -186,6 +186,17 @@ public final class AudioRescue {
            早退路径也不能漏。它的诊断走自己的队列，由本类 pollOutbox() 带出，
            不新增 smali 触点，也不挤占下面的音频救援诊断。 */
         SessionGuard.feed(ctx, line);
+        /* 媒体键路由要一个 Context 才能查前台包与媒体会话；这里顺手带上，
+           不新增 smali 触点。屏幕灭着起会话时先点亮，否则原生 Car+ 界面
+           拉起来也是黑屏（用户侧的观感就是「拉不起来」）。 */
+        if (ctx != null) {
+            MediaKeyRouter.setContext(ctx);
+            if (line.startsWith("SESSION_CPU_LEASE")
+                    || line.startsWith("CARPLAY_MEDIA_READY")) {
+                ScreenWake.wake(ctx, line.startsWith("SESSION_CPU_LEASE")
+                        ? "session" : "media-ready");
+            }
+        }
         /* AudioDiag 是 classes2.dex 里挂在同一日志流上的音频档位诊断，只读、
            只对 'A' 开头的行做解析，诊断走自己的队列由 pollOutbox() 带出。
            放在 SessionGuard 之后、所有业务分支之前；只有长度 < 2 的无意义行

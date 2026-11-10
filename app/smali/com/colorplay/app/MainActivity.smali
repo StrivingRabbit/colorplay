@@ -13773,6 +13773,12 @@
     .line 5
     invoke-super/range {p0 .. p1}, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
 
+    # 1.0.4-beta.7: 锁屏/熄屏时也要能看到界面。窗口标志与 setShowWhenLocked 都在
+    # ScreenWake.onActivity 里，幂等；onResume 也调一次覆盖「从锁屏回来」的场景。
+    # 这里用 v0（前面已 move-object/from16 v0, p0）：本方法 .locals 16，p0 是 v16，
+    # 超出 invoke-static 的 4 位寄存器范围。
+    invoke-static {v0}, Lcom/colorplay/app/ScreenWake;->onActivity(Landroid/app/Activity;)V
+
     .line 6
     .line 7
     .line 8
@@ -16427,6 +16433,8 @@
 
     .line 1
     invoke-super {p0}, Landroid/app/Activity;->onResume()V
+
+    invoke-static {p0}, Lcom/colorplay/app/ScreenWake;->onActivity(Landroid/app/Activity;)V
 
     invoke-static {p0}, Lcom/colorplay/app/CompanionPairing;->refresh(Landroid/app/Activity;)V
 

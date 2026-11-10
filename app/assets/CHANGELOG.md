@@ -16,6 +16,83 @@
 
 ---
 
+# ColorPlay 1.0.4-beta.7 更新日志
+
+版本：1.0.4-beta.7（versionCode 1000407）
+更新日期：2026-11-10
+基线：**1.0.4-beta.6**（自动连接日志自证 + WLAN 有界等待）
+性质：**媒体键归属 + 锁屏可拉起 + 蓝牙连接时序**三处修正。
+
+## 一、方向盘上下曲现在跟随「当前显示的 App」
+
+beta.5 起方向盘按键已经能用了（真车日志 `HID_IAP2_REPORT ... injected=1 note=ok`
+连续 75 帧无失败），但归属不对：酷狗没停就一直占着系统的媒体键路由，人在抖音里
+按上下曲，动的还是酷狗；只有手动暂停酷狗，抖音才接管。
+
+根因是 Android 的媒体键按「谁在播放」路由，**不是**按「谁在屏幕上」。本版新增
+`MediaKeyRouter`：按键到达时先问系统当前前台是哪个包，如果这个包自己有活跃的
+媒体会话，就把这一条按键直接投给它，并跳过原来那条「写进原生 Car+ 引擎」的路径，
+避免一次按键被两个 App 各吃一遍。
+
+它需要两个系统开关（都由用户手动开一次，App 内不能自行授予）：
+
+| 开关 | 位置 | 作用 |
+|---|---|---|
+| 通知使用权 | 设置 → 通知与状态栏 → 通知使用权 → ColorPlay | 允许读取媒体会话列表 |
+| 使用情况访问 | 设置 → 应用 → 特殊应用权限 → 使用情况访问 → ColorPlay | 判断当前前台是哪个 App |
+
+**任一没开就自动退回 beta.6 的行为**（谁在播放控制谁），不会更差、也不会「按了没反应」。
+前台 App 没有自己的媒体会话（例如停在桌面、设置页）时同样退回系统默认路由。
+
+判读日志：`MEDIA_ROUTE target=<包名> key=<键码> sessions=<n> ok=1` 表示已改投前台；
+`ok=0 reason=no-session` 表示前台没有会话、按默认路由；`skip reason=no-usage-access`
+表示使用情况访问没授权。
+
+## 二、锁屏 / 熄屏时拉不起 Car+
+
+会话开始时如果屏幕是灭的，CPU 有 wakelock 但屏幕黑着，原生 Car+ 界面即使被拉起来
+也看不见，观感就是「拉不起来」。本版：
+
+- 会话开始（`SESSION_CPU_LEASE`）与画面就绪（`CARPLAY_MEDIA_READY`）时，若屏幕灭着
+  就申请一次带 `ACQUIRE_CAUSES_WAKEUP` 的唤醒锁（8 秒自动释放，不常驻）。
+- 清单新增 `SYSTEM_ALERT_WINDOW`：Android 10+ 只有持有悬浮窗权限的 App 才允许从后台
+  启动 Activity。
+- 本 App 界面补 `setShowWhenLocked` / `setTurnScreenOn`，并在窗口上补传统标志兜底。
+
+**还需要你手动开一个开关**：设置 → 应用管理 → ColorPlay → 权限管理 → 「后台弹出界面」
+（ColorOS 专有，部分机型叫「悬浮窗」）。不开的话，系统仍会拦掉后台拉起界面这一步。
+
+判读日志：`SCREEN_WAKE acquired` / `SCREEN_WAKE skip interactive=true`。
+
+## 三、蓝牙通路的连接时序回退到 1.0.3.3 的 4 秒
+
+18:17 日志里成功的那次（09:17 会话）时间线：
+
+```
++1.04s  RFCOMM_SELECTED_PEER_ACTIVE_CONNECT_START   ← 主动去连车机
++2.76s  RFCOMM_CONNECT_DIAGNOSTIC attempt=1 ... elapsed_ms=1717  失败
++3.26s  RFCOMM_SELECTED_PEER_ACCEPTED               ← 车机连过来，比失败只晚 0.5s
++4.34s  WIFI_NETWORK_REQUEST_SUBMITTED
++9.48s  WIFI_NETWORK_READY_WAITING_CARPLAY_ENDPOINT  ← 关联车机热点花了 5.1s
++14.55s CARPLAY_MEDIA_READY
+```
+
+主动连接在 1 秒就发出，和车机的回连在蓝牙栈里互相排队，把对端连接拖到了 3.26 秒。
+本版把只监听窗口恢复成 **4 秒**（1.0.3.3 的值）：车机自己连上来就不再发主动连接。
+
+需要说明的是，走蓝牙这条路的 14.5 秒里，**大头是系统关联车机热点的 5.1 秒**（这段在
+ColorPlay 之外，`WifiNetworkSpecifier` 的扫描+关联耗时），本版没有改它。走 WLAN 直连
+那条路实测只要 **2.9~3.1 秒**（本次日志 4 个会话全部如此），两条路差距主要在这里。
+
+## 四、升级提示
+
+- 覆盖安装即可，配置与配对信息不变。
+- 本版新增了两个「可选能力」的开关，不授权也能正常用，只是媒体键仍按系统默认路由。
+- 真车与盒子回归仍未做；`HID_IAP2_REPORT`、`MEDIA_ROUTE`、`SCREEN_WAKE` 三条日志
+  是这一版的判据。
+
+---
+
 # ColorPlay 1.0.4-beta.6 更新日志
 
 版本：1.0.4-beta.6（versionCode 1000406）

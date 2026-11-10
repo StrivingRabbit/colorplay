@@ -19,6 +19,10 @@
     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND"/>
     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND"/>
     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE"/>
+    <!-- 锁屏/后台起会话时把原生 Car+ 界面拉起来：Android 10+ 只有持有悬浮窗权限的
+         App 才允许从后台启动 Activity；ColorOS 另有「后台弹出界面」开关需用户手动打开。 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
     <uses-feature android:name="android.software.companion_device_setup" android:required="false"/>
     <queries>
         <package android:name="com.oplus.ocar"/>
@@ -46,5 +50,10 @@
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED"/>
             </intent-filter>
         </receiver>
+        <service android:exported="true" android:label="ColorPlay" android:name=".MediaKeyRouter$MediaKeyListener" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService"/>
+            </intent-filter>
+        </service>
     </application>
 </manifest>
