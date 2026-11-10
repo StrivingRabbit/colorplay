@@ -16,6 +16,81 @@
 
 ---
 
+# ColorPlay 1.0.4-beta.6 更新日志
+
+版本：1.0.4-beta.6（versionCode 1000406）
+更新日期：2026-11-10
+基线：**1.0.4-beta.5**（方向盘媒体键 + 自动连接）
+性质：**诊断可读性 + 自动连接补强版**。不含新的按键/音频行为改动。
+
+## 一、为什么出这一版：上一份日志跑的不是 beta.5
+
+用户 2026-11-10 17:31 的日志 `ColorPlay-log-20261110-173103.txt`（1679 行 / 5 个会话）
+里，三处独立证据都指向 **1.0.4 正式版**，而不是 beta.5：
+
+| 证据 | 日志原文 | 说明 |
+|---|---|---|
+| 应用自报版本 | `APP_START version=1.0.4`、`USER_UI_OPEN version=1.0.4` | 来自 PackageManager |
+| service 自报版本 | `APP_BUILD version=1.0.4 code=1000400` | 1000400 = 1.0.4 正式版；beta.5 应为 1000405 |
+| beta 专属诊断 | `CONNSEL_` / `HID_IAP2` / `SESSION_GUARD` / `DIAG_AUDIO` / `HID_FIX` 全部 **0 条** | beta.1~beta.5 的代码一行都没跑 |
+
+结论：**beta.5 的真机行为至今没有被验证过**。那份日志里
+`正在自动连接所选车机。仅在系统提示时允许 WLAN 连接…` 后面紧跟
+`Listening for the selected paired receiver`，正是 `MainActivity.A0()` 在
+内存字段 `p == 0` 时的老行为（`p` 只在「手动选 WLAN」回调里赋值，冷启动必为 0），
+也就是 beta.5 要修的那个病根本身 —— 不是 beta.5 修坏的新问题。
+
+## 二、本版做了什么
+
+### 1. 每次 App 启动打一行 `CONNSEL_BOOT`（自证 + 决策留痕）
+
+```
+CONNSEL_BOOT app=<versionName>/<versionCode> rev=1.0.4-beta.6 auto=0|1 mode=bt|wlan
+             addr=0|1 consent=0|1 running=0|1 wifi=<handle> wifis=<总数>/v<validated数>
+```
+
+一句话同时回答四个问题：跑的是哪个包、自动连接开关开没开、上次是 WLAN 还是蓝牙模式、
+这一瞬系统里有没有可用的车机 WLAN。**以后不必再靠行为反推装的是哪个版本。**
+
+### 2. 打开 App 时把 WLAN 等出来（有界 6 秒）
+
+上次是 WLAN 模式、但打开 App 这一瞬手机还没（重新）连上车机热点时，旧实现会立刻
+退化成蓝牙等待，用户看到的就是「上次明明选的 WLAN，这次又走蓝牙」。本版改为：
+
+- 后台线程每 750ms 查一次，最多 8 次（≈6 秒），查到就带 `useCurrentWifi` 启动；
+- 等不到才落回蓝牙等待，并明确记一行 `reason=bt-wait-no-wlan`，不再静默降级；
+- 用户中途自己点了连接（`remember()`）、或会话已被别的入口连上，立即取消等待。
+
+### 3. 自动启动去重与节流
+
+`onResume` 会反复触发自动连接检查，而 service 从「收到 START」到 `L1()` 为真之间
+有几百毫秒空档——旧实现可能连发两三次 START。本版在唯一启动点
+`AutoConnectMode.start()` 里加了「已在连接就跳过」「8 秒内不重复启动」两道闸，
+并把每次结果写成 `autoConnect started|skipped-running|skipped-throttled|blocked:…`。
+
+### 4. `apply()` 跳过时带上原因
+
+`CONNSEL_apply skipped: last mode was WLAN but no unvalidated WLAN is bound wifis=1/v1`
+—— 直接看出「只有家用 WiFi（validated）所以没敢绑」。
+
+## 三、下一份日志怎么看
+
+1. 先看 `CONNSEL_BOOT app=`：若不是 `1.0.4-beta.6/1000406`，说明装的还是旧包。
+2. 再看 `mode=`：`wlan` 才代表上次记录的是 WLAN 直连；`bt` 代表上次就是蓝牙模式，
+   本版会照旧走蓝牙等待（这是设计，不是 bug）。
+3. 再看紧跟的 `autoConnect …` 一行：`started mode=wlan` 才是真正走了车机 WLAN。
+4. 若出现 `wait timeout … reason=bt-wait-no-wlan`，说明等满 6 秒车机热点都没连上，
+   应在手机系统里确认车机热点是否已连、以及是否被系统当成「无法上网」自动断开。
+
+## 四、本版没有做的事
+
+- 没有改方向盘按键（`HidIap2`）与音频（`AudioDiag` / `AudioRescue`）任何逻辑；
+- 没有实现 iDrive 旋钮（本车 `CAPS knobs=0` 未声明）、`0xCD` 播放/暂停切换键、
+  HID carrier `CONTROL→EVENT`；
+- 仍**不做**「不打开 App 后台自动连接」的宣称（见文件顶部勘误）。
+
+---
+
 # ColorPlay 1.0.4-beta.5 更新日志
 
 版本：1.0.4-beta.5（versionCode 1000405）

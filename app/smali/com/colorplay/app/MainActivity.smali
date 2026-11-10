@@ -13602,6 +13602,8 @@
 # The new one uses the persisted selected_address and re-applies the last
 # manually chosen receiver WLAN mode. Kept as a one-line bridge so the
 # existing call site in onCreate/onResume stays untouched.
+# 1.0.4-beta.6: autoConnect() also emits CONNSEL_BOOT (build + decision inputs)
+# and waits up to ~6s for the car WLAN to come up before falling back to bt-wait.
 .method private autoConnectCheck()V
     .locals 1
 
