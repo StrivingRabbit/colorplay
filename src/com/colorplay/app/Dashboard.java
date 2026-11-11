@@ -93,8 +93,21 @@ public final class Dashboard {
     private int lastStage = -2;
     private boolean lastReconnectHint = false;
 
-    private static final long AUTO_RETRY_GAP_MS = 30000L;
-    private static final int AUTO_RETRY_MAX = 3;
+    /* 自动重连节奏（1.0.4-beta.10）：原来固定 30 秒一次、最多 3 次。配合
+       「只有界面刷新才会 tick」这一条，用户停在首页干等一分钟是常态。
+       改成前紧后松：4s / 8s / 15s / 25s，四次机会都在头一分钟内用完。
+       仍保留次数上限与 8 秒节流语义，不会无限重试。 */
+    private static final long[] AUTO_RETRY_GAPS = {4000L, 8000L, 15000L, 25000L};
+    private static final int AUTO_RETRY_MAX = AUTO_RETRY_GAPS.length;
+
+    /** 第 n 次重试之后该等多久（超出数组长度就用最后一档）。 */
+    private long retryGapFor(int count) {
+        int i = count < 0 ? 0 : count;
+        if (i >= AUTO_RETRY_GAPS.length) {
+            i = AUTO_RETRY_GAPS.length - 1;
+        }
+        return AUTO_RETRY_GAPS[i];
+    }
 
     /* ---- 以下为性能缓存：避免每次刷新重复取 prefs / 反射 / 格式化 ---- */
 
@@ -639,7 +652,13 @@ public final class Dashboard {
             limit = AUTO_RETRY_MAX;
         }
         long now = SystemClock.elapsedRealtime();
-        if (now - lastAutoRetryAt < AUTO_RETRY_GAP_MS) {
+        if (now - lastAutoRetryAt < retryGapFor(autoRetryCount)) {
+            return;
+        }
+        /* 别的入口（后台连接守护 / 刚打开 App 的那次自动连接）三秒内发过 START，
+           这一次让位——两边同时补发会把同一个会话打两次。不推进 lastAutoRetryAt，
+           下一秒还能继续判断。 */
+        if (AutoConnectMode.startedWithin(3000L)) {
             return;
         }
         /* 关键：无论成功与否都推进时间戳，否则未选车机时会每 600ms 反复尝试 */
@@ -648,7 +667,7 @@ public final class Dashboard {
             setTextIfChanged(tvRetryHint, "已自动重试 " + limit + " 次，请手动重连");
             return;
         }
-        if (startConnect()) {
+        if (startConnect(false)) {
             autoRetryCount++;
             setTextIfChanged(tvRetryHint, "自动重连中… (" + autoRetryCount + "/" + limit + ")");
         } else {
@@ -657,7 +676,7 @@ public final class Dashboard {
     }
 
     private void manualRetry() {
-        if (startConnect()) {
+        if (startConnect(true)) {
             lastAutoRetryAt = SystemClock.elapsedRealtime();
             autoRetryCount = 0;
             setTextIfChanged(tvRetryHint, "已重新发起连接…");
@@ -666,8 +685,16 @@ public final class Dashboard {
         }
     }
 
-    /** 直接拉起连接服务（不改动原连接逻辑，只是复用同一个入口 Intent） */
-    private boolean startConnect() {
+    /**
+     * 直接拉起连接服务（不改动原连接逻辑，只是复用同一个入口 Intent）。
+     *
+     * @param byUser {@code true} 表示是用户点的「重新连接」——此时要撤回
+     *               {@code CarPlusAuto} 的否决窗口，否则会话通了也不会进 Car+，
+     *               车机一直黑着，看起来像「重连特别慢」。
+     *               自动重连（{@code autoReconnectTick}）必须传 {@code false}：
+     *               那条路径正是否决窗口要挡的对象。
+     */
+    private boolean startConnect(boolean byUser) {
         try {
             Activity a = activity;
             if (a == null || a.isFinishing() || a.isDestroyed()) {
@@ -710,6 +737,12 @@ public final class Dashboard {
                WLAN 时 apply() 不改 Intent，行为与修复前一致。 */
             AutoConnectMode.apply(a, it);
             a.startForegroundService(it);
+            /* 告知 AutoConnectMode：START 是这里发的，让它的守护自节流别马上再补一发。 */
+            AutoConnectMode.noteStart("dashboard");
+            /* 用户主动点的重连：撤回否决窗口，这次连上就该弹。 */
+            if (byUser) {
+                CarPlusAuto.clearVeto(a, "manual-reconnect");
+            }
             /* 本 App 发起的重连绕过了 A0()，补记「连上后自动进 Car+」的意图；
                放在 startForegroundService 之后，启动失败不留僵尸意图。 */
             CarPlusAuto.markPending(a, "dashboard-reconnect");

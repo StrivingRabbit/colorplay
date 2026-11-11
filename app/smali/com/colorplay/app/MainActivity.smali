@@ -424,6 +424,14 @@
     # 让补位类交出「待进 Car+」意图，避免过期时把这里刚置的 g 当成自己的回收掉。
     invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->onNativeArm(Landroid/app/Activity;)V
 
+    # 1.0.4-beta.10: 用户手动点了车机 —— 撤掉后台「连接守护」与断开后的否决窗口。
+    # 不撤的话：守护会在几秒后补发一次 START 去打断这条手动连接；否决窗口会让
+    # 这次连上之后不自动进 Car+，车机一直黑着，看起来就是「重连特别慢」。
+    # v0 在此处空闲（后面 iget-wide v0 会重新赋值），.locals 6 足够。
+    const-string v0, "manual-device"
+    invoke-static {p0, v0}, Lcom/colorplay/app/AutoConnectMode;->cancelGuard(Landroid/content/Context;Ljava/lang/String;)V
+    invoke-static {p0, v0}, Lcom/colorplay/app/CarPlusAuto;->clearVeto(Landroid/content/Context;Ljava/lang/String;)V
+
     .line 78
     .line 79
     iget-wide v0, p0, Lcom/colorplay/app/MainActivity;->p:J

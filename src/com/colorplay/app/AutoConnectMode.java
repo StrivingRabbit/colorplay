@@ -9,6 +9,8 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -109,7 +111,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.6";
+    public static final String BUILD_REV = "1.0.4-beta.10";
 
     private static final String TAG = "AutoConnectMode";
 
@@ -136,11 +138,29 @@ public final class AutoConnectMode {
        以 A 开头的日志行，用 C 前缀可保证本类诊断只被当作普通日志带出。 */
     private static final String LOG_PREFIX = "CONNSEL_";
 
-    /* WLAN 有界等待：8×750ms ≈ 6s。选 6 秒是因为 Android 重新连上已知热点
-       通常在 1~3 秒内完成（DHCP 慢时更久），而超过 6 秒用户已经在怀疑「没反应」了；
-       等不到就落回蓝牙等待，且日志会写清 reason。 */
-    private static final int WAIT_STEPS = 8;
+    /* WLAN 有界等待：2×750ms = 1.5s。1.0.4-beta.10 从 6 秒收到 1.5 秒 ——
+       真机反馈「手机根本没连车机热点，热点是连接过程里才连上的」，那种情况下
+       系统不会因为我们在等就自己去关联热点，6 秒是白等；而热点已经在的话，
+       handle 在打开 App 的那一刻就取得到，根本不需要等。 */
+    private static final int WAIT_STEPS = 2;
     private static final long WAIT_STEP_MS = 750L;
+
+    /* ---- 连接守护（1.0.4-beta.10，参考 CarDroid 的连接编排）----
+       CarDroid 的车机端把能力「在后台待机和每轮连接结束后持续保留」，
+       服务常驻等对端 accept，所以它的连接是「一碰就上」。
+       ColorPlay 原来只有 onResume 那一次机会：那一刻若会话还在收尾、
+       或吃到 8 秒节流，就静默放弃，然后只能等界面下一次 onResume ——
+       用户停在首页不动时根本等不到，表现就是「几十秒到 2 分钟」。
+       这里补一个短窗口的后台守护：不依赖界面刷新，每 4 秒看一眼，
+       没连上就补发一次 START，直到连上 / 用户接管 / 窗口到期。 */
+    private static final long GUARD_FIRST_MS = 2000L;
+    private static final long GUARD_INTERVAL_MS = 4000L;
+    private static final long GUARD_WINDOW_MS = 45000L;
+    private static final int GUARD_MAX_TRIES = 10;
+    /* 两次「真正发出 START」的最小间隔。守护绕过了 8 秒节流，必须自己防双发：
+       服务冷启动到 f1 置真有 1~3 秒空档，这期间 alreadyConnected() 还是 false，
+       2 秒就补发会把刚起来的会话打断。 */
+    private static final long GUARD_MIN_REISSUE_MS = 2500L;
 
     /** boot 行最小间隔：{@code z0()} 在 onResume 也会调，避免刷屏。 */
     private static final long BOOT_TRACE_GAP_MS = 5000L;
@@ -165,10 +185,30 @@ public final class AutoConnectMode {
     private static boolean sWaitActive;
     private static long sLastBootTrace;
     private static boolean sBootTraced;
-    private static long sLastStartAt;
-    private static boolean sStarted;
+    /* volatile：写方可能是等 WLAN 的后台线程（runWait），读方是主线程的守护。 */
+    private static volatile long sLastStartAt;
+    private static volatile boolean sStarted;
     /** 最近一次 WLAN 枚举的摘要（{@code 总数/validated数}），只进日志，不含 SSID / 地址。 */
     private static volatile String sWifiDiag = "none";
+
+    /* ---- 连接守护状态。全部只在主线程的 Runnable 与下面几个入口之间流转，
+       用 LOCK 保护；锁内不做反射、不落盘、不调 binder。 ---- */
+    private static final Handler GUARD_HANDLER = new Handler(Looper.getMainLooper());
+    private static final Runnable GUARD_TASK = new Runnable() {
+        @Override
+        public void run() {
+            guardTick();
+        }
+    };
+    private static Context sGuardCtx;
+    private static String sGuardAddr;
+    private static boolean sGuardOn;
+    private static int sGuardTries;
+    private static long sGuardStartAt;
+
+    /** 反射缓存：{@code WirelessCarPlayService.s1()}（running && ready）。 */
+    private static volatile Method sS1Method;
+    private static volatile boolean sS1LookupDone;
 
     private AutoConnectMode() {
     }
@@ -186,11 +226,13 @@ public final class AutoConnectMode {
         try {
             boolean currentWifi = handle != 0L;
             /* 手动了就以手动为准：取消还在等 WLAN 的轮询线程，否则它会在几百
-               毫秒后再发一次 WIRELESS_START，和这次手动启动打架。 */
+               毫秒后再发一次 WIRELESS_START，和这次手动启动打架。
+               同时撤掉连接守护：用户自己点了连接，后台不该再补发第二次。 */
             synchronized (LOCK) {
                 sWaitToken.incrementAndGet();
                 sWaitActive = false;
             }
+            cancelGuard(c, "manual-start");
             /* 同步落盘：apply() 只保证内存即时更新，冷启动是新进程，若用户在
                写完模式后立刻被强杀/崩溃，磁盘可能还没 flush，下次会读到旧模式。
                一次连接只写一次，commit() 的几毫秒开销可接受。 */
@@ -278,7 +320,10 @@ public final class AutoConnectMode {
                 return;
             }
             if (running) {
+                /* 会话在跑，但「在跑」不等于「连好了」——也可能正在收尾。
+                   挂上守护：等它真的停下或真的就绪，而不是永久放弃。 */
                 log(a, "autoConnect skipped: session already running");
+                startGuard(a, addr, "skipped-running");
                 return;
             }
             if (!wifiMode) {
@@ -479,6 +524,190 @@ public final class AutoConnectMode {
                 + " handle=" + handle
                 + " reason=" + reason
                 + " fill=" + (it == null ? "?" : String.valueOf(it.getBooleanExtra(EXTRA_FILL, false))));
+        /* 真的发出去了，就把守护挂上：它负责在「几秒后发现根本没人连」时补发，
+           不再指望界面的下一次 onResume。
+           被节流 / 被「会话在收尾」挡掉同样要挂——那两种情况下什么都没发出去，
+           不挂守护就等于永久放弃。 */
+        if ("started".equals(outcome)
+                || "skipped-throttled".equals(outcome)
+                || "skipped-running".equals(outcome)) {
+            startGuard(c, addr, reason);
+        }
+    }
+
+    /* ===================== 连接守护 ===================== */
+
+    /**
+     * 挂上一个短窗口的后台守护：不依赖界面刷新，每 {@link #GUARD_INTERVAL_MS} 看一眼。
+     *
+     * <p>为什么需要它：{@link #autoConnect} 只在 {@code z0()}（onCreate/onResume）里跑一次，
+     * 那一刻若会话还在收尾（{@code L1()} 仍真）或吃到 8 秒节流，就直接 return 了，
+     * 之后再没有第二次机会——用户停在首页不动时只能干等。而 CarDroid 那一侧的做法是
+     * 把能力在后台持续保留、由后台盯着连接，不靠界面。</p>
+     *
+     * <p>停下来的条件（任一命中即收手，绝不无限重试）：连好了、用户断开（否决窗口）、
+     * 用户手动接管、自动连接被关掉、45 秒窗口到期、10 次上限。</p>
+     */
+    /** 供 smali 调用点（开机 / ACL 广播）挂守护，省掉传 reason 的寄存器约束。 */
+    public static void guard(Context c, String addr) {
+        startGuard(c, addr, "receiver");
+    }
+
+    /**
+     * 别的入口（{@code Dashboard} / 开机广播 / 伴侣唤醒）发出 START 后告知本类。
+     *
+     * <p>守护自节流用的是 {@link #sLastStartAt}，只有 {@link #start} 会更新它。
+     * 其他入口若不上报，守护会以为「上一次 START 是很久以前」，2 秒后就对着
+     * 刚建立起来的会话再发一次。</p>
+     */
+    public static void noteStart(String reason) {
+        sStarted = true;
+        sLastStartAt = SystemClock.elapsedRealtime();
+    }
+
+    /** 距离上一次发出 START 是否在 {@code ms} 以内（给 {@code Dashboard} 让位用）。 */
+    public static boolean startedWithin(long ms) {
+        return sStarted && SystemClock.elapsedRealtime() - sLastStartAt < ms;
+    }
+
+    private static void startGuard(Context c, String addr, String reason) {
+        if (c == null || addr == null || addr.length() == 0) {
+            return;
+        }
+        boolean already;
+        synchronized (LOCK) {
+            sGuardCtx = c.getApplicationContext();
+            sGuardAddr = addr;
+            already = sGuardOn;
+            if (!already) {
+                sGuardOn = true;
+                sGuardTries = 0;
+                sGuardStartAt = SystemClock.elapsedRealtime();
+            }
+        }
+        if (already) {
+            /* 已经在守：不重置窗口，否则每次 onResume 都把 45 秒续上，等于无限重试 */
+            return;
+        }
+        log(c, "guard start reason=" + reason
+                + " window=" + GUARD_WINDOW_MS + "ms interval=" + GUARD_INTERVAL_MS + "ms");
+        GUARD_HANDLER.removeCallbacks(GUARD_TASK);
+        GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_FIRST_MS);
+    }
+
+    /** 收手。用户手动连接 / 用户断开 / 连接完成都会走到这里。 */
+    public static void cancelGuard(Context c, String reason) {
+        boolean was;
+        int tries;
+        long age = 0L;
+        synchronized (LOCK) {
+            was = sGuardOn;
+            tries = sGuardTries;
+            if (was) {
+                age = SystemClock.elapsedRealtime() - sGuardStartAt;
+            }
+            sGuardOn = false;
+            sGuardTries = 0;
+            sGuardCtx = null;
+            sGuardAddr = null;
+        }
+        GUARD_HANDLER.removeCallbacks(GUARD_TASK);
+        if (was && c != null) {
+            log(c, "guard stop reason=" + reason + " tries=" + tries + " age=" + age + "ms");
+        }
+    }
+
+    /** 守护的一轮。全部重活（反射、落盘、binder）都在锁外。 */
+    private static void guardTick() {
+        Context c;
+        String addr;
+        int tries;
+        long startAt;
+        synchronized (LOCK) {
+            if (!sGuardOn) {
+                return;
+            }
+            c = sGuardCtx;
+            addr = sGuardAddr;
+            tries = sGuardTries;
+            startAt = sGuardStartAt;
+        }
+        if (c == null || addr == null) {
+            cancelGuard(c, "no-target");
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        long age = now - startAt;
+        if (age > GUARD_WINDOW_MS) {
+            cancelGuard(c, "window elapsed");
+            return;
+        }
+        if (tries >= GUARD_MAX_TRIES) {
+            cancelGuard(c, "cap " + GUARD_MAX_TRIES);
+            return;
+        }
+        /* 用户刚点过断开：立刻收手。这是硬约束——自动补写不能让用户的操作白做。 */
+        if (CarPlusAuto.isVetoed()) {
+            cancelGuard(c, "user-disconnected");
+            return;
+        }
+        if (!prefs(c).getBoolean(KEY_AUTO, false)) {
+            cancelGuard(c, "auto-off");
+            return;
+        }
+        if (sessionReady()) {
+            cancelGuard(c, "connected");
+            return;
+        }
+        if (alreadyConnected()) {
+            /* 会话正在建立或收尾。这时候补发 START 会把它打断，不如等下一轮。 */
+            GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
+            return;
+        }
+        /* 自节流：上一次 START 才发出不到 2.5 秒，服务可能还在冷启动，
+           f1 没来得及置真。这一刻补发等于对同一个会话打两次 START。 */
+        if (sStarted && now - sLastStartAt < GUARD_MIN_REISSUE_MS) {
+            GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
+            return;
+        }
+        synchronized (LOCK) {
+            if (!sGuardOn) {
+                return;
+            }
+            sGuardTries = tries + 1;
+        }
+        boolean wifiMode = prefs(c).getBoolean(KEY_MODE, false);
+        long handle = wifiMode ? currentWifiHandle(c) : 0L;
+        log(c, "guard retry n=" + (tries + 1) + " age=" + age + "ms"
+                + " mode=" + (handle != 0L ? "wlan" : "bt-wait"));
+        /* enforceGap=false：守护本身就是节流（4 秒一轮），再吃 8 秒窗口会被自己挡掉。 */
+        start(c, addr, handle, "guard-" + (tries + 1), false, NO_TOKEN);
+        GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
+    }
+
+    /**
+     * 会话是否真的就绪（{@code WirelessCarPlayService.s1()} = running && ready_for_source）。
+     *
+     * <p>用 s1 而不是 L1 判断「连好了」：L1 只是「服务在跑」，从发出 START 到真的能出画面
+     * 之间还有一段；那一段里补发 START 会打断正在建立的会话。</p>
+     */
+    private static boolean sessionReady() {
+        try {
+            Method m = sS1Method;
+            if (m == null) {
+                if (sS1LookupDone) {
+                    return false;
+                }
+                m = Class.forName(SERVICE_CLS).getMethod("s1");
+                sS1Method = m;
+                sS1LookupDone = true;
+            }
+            Object r = m.invoke(null);
+            return r instanceof Boolean && ((Boolean) r).booleanValue();
+        } catch (Throwable t) {
+            sS1LookupDone = true;
+            return false;
+        }
     }
 
     /**

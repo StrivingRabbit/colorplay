@@ -113,6 +113,38 @@ public final class CarPlusAuto {
     }
 
     /**
+     * 否决窗口是否生效（用户刚点过「断开」）。
+     *
+     * <p>供 {@code AutoConnectMode} 的连接守护每轮判断：用户已经明确断开，
+     * 守护必须收手，不能 4 秒后又把会话拉回来。{@link #clearVeto} 之后恢复。</p>
+     */
+    public static boolean isVetoed() {
+        synchronized (LOCK) {
+            long now = SystemClock.elapsedRealtime();
+            return sVetoAt != 0L && now - sVetoAt < VETO_MS;
+        }
+    }
+
+    /**
+     * 撤回否决窗口——用户<b>主动</b>发起连接时调用（列表里点车机 / 点「重新连接」）。
+     *
+     * <p>否决窗口的本意是挡「用户断开之后，别人替他发起的重连」；一旦用户自己
+     * 又点了连接，这个保护就没意义了。不撤回的话，会话通了却因为
+     * {@link #markPending} 被否决而不进 Car+，车机一直黑着，直到用户再操作一次
+     * ——这正是「断开再重连要等很久」的来源。</p>
+     */
+    public static void clearVeto(Context c, String reason) {
+        boolean had;
+        synchronized (LOCK) {
+            had = sVetoAt != 0L;
+            sVetoAt = 0L;
+        }
+        if (had) {
+            log(c, "veto cleared by user action reason=" + reason);
+        }
+    }
+
+    /**
      * 记下「这次连接是本 App 发起的」。
      *
      * <p>四个调用点都在 {@code startForegroundService} 成功之后：{@code AutoConnectMode.start()}
