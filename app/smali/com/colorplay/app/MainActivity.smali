@@ -412,7 +412,7 @@
     # the Activity (Context). Read-only w.r.t. the Intent in p1.
     invoke-static {p0, v1, v2}, Lcom/colorplay/app/AutoConnectMode;->remember(Landroid/content/Context;J)V
 
-    # 1.0.4-beta.11: 「用户接管」的三件事必须放在 startForegroundService 之前 ——
+    # 1.0.4-beta.10: 「用户接管」的三件事必须放在 startForegroundService 之前 ——
     #   1) 让补位类交出「待进 Car+」意图，避免它在过期时把这里马上要置的 g 当成
     #      自己的回收掉；
     #   2) 撤掉后台连接守护，否则它会在几秒后补发一次 START 打断这条手动连接；
