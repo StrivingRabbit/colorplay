@@ -64,12 +64,29 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       不必再靠 {@code APP_BUILD} 逐字比对。</li>
  *   <li>{@link #waitForWlan} 有界等待：上次是 WLAN 模式、但打开 App 这一刻手机
  *       还没（重新）连上车机热点时，最多等 {@link #WAIT_STEPS}×{@link #WAIT_STEP_MS}
- *       ≈ 6 秒把 WLAN 等出来，再启动；等不到才落回蓝牙等待并<b>明确记一行</b>
+ *       ≈ 1.5 秒（beta.6~beta.9 曾是 6 秒）把 WLAN 等出来，再启动；
+ *       等不到才落回蓝牙等待并<b>明确记一行</b>
  *       {@code reason=bt-wait-no-wlan}。旧实现这一瞬直接退化成蓝牙，用户看到的就是
  *       「上次明明选的 WLAN，这次又走蓝牙」。</li>
  *   <li>{@link #remember} 会取消正在等待的 WLAN 轮询（用户自己点了连接），
- *       {@link #start} 再判一次 {@code alreadyConnected()}，避免自动与手动双启。</li>
+ *       {@link #start} 再判一次会话状态（{@code L1()}），避免自动与手动双启。</li>
  * </ol></p>
+ *
+ * <p><b>1.0.4-beta.10 起的连接守护（唯一一套后台重试）</b>：
+ * 上面这些入口都只有「一次机会」——发一次 {@code WIRELESS_START} 就结束，
+ * 之后再没有人管它到底连上没有。{@link #startGuard} 补上这一环：主线程
+ * {@code Handler} + {@code ApplicationContext}，每 4 秒看一眼，没连上就补发，
+ * 最长 45 秒、最多 10 次，任一收手条件命中立刻停。</p>
+ *
+ * <p>与 {@code Dashboard} 的分工必须明确，否则两边会互相打断：
+ * <ul>
+ *   <li>{@code Dashboard.autoReconnectTick} 是<b>界面驱动</b>的重连（断线后重启会话），
+ *       只负责「服务停了要重新拉起来」，节奏 4/8/15/25 秒；</li>
+ *   <li>本类的守护是<b>后台驱动</b>的兜底（START 发出去没人应答），
+ *       只在自动连接路径上挂；</li>
+ *   <li>守护在跑时 {@code Dashboard} 整轮跳过（{@link #isGuarding()}），
+ *       避免同一个会话在 4 秒内被两边各打一次 START。</li>
+ * </ul></p>
  *
  * <p><b>持久化状态（都在 {@code wireless-ui}）</b>：
  * <table border="1">
@@ -88,7 +105,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <table border="1">
  *   <tr><td>入口</td><td>要不要连</td><td>怎么连</td></tr>
  *   <tr><td>{@link #autoConnect}</td><td>自己读 {@code auto_connect}</td>
- *       <td>读持久化模式 + 实时取 WLAN（必要时等 6 秒），{@link #start}</td></tr>
+ *       <td>读持久化模式 + 实时取 WLAN（必要时等 1.5 秒），{@link #start}</td></tr>
  *   <tr><td>{@code AutoConnectReceiver}（开机）</td>
  *       <td>自己读 {@code auto_connect}</td><td>{@link #apply}</td></tr>
  *   <tr><td>{@code CarCompanionDeviceService}（后台唤醒）</td>
@@ -111,7 +128,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.10";
+    public static final String BUILD_REV = "1.0.4-beta.11";
 
     private static final String TAG = "AutoConnectMode";
 
@@ -158,9 +175,25 @@ public final class AutoConnectMode {
     private static final long GUARD_WINDOW_MS = 45000L;
     private static final int GUARD_MAX_TRIES = 10;
     /* 两次「真正发出 START」的最小间隔。守护绕过了 8 秒节流，必须自己防双发：
-       服务冷启动到 f1 置真有 1~3 秒空档，这期间 alreadyConnected() 还是 false，
+       服务冷启动到 f1 置真有 1~3 秒空档，这期间 L1() 还是 false，
        2 秒就补发会把刚起来的会话打断。 */
     private static final long GUARD_MIN_REISSUE_MS = 2500L;
+    /* 连续补发这么多次、却一次都没见过会话真的活起来（L1() 为真），就认为
+       START 根本没生效（后台启动被系统拦掉 / 地址失效 / 组件异常）。
+       再发多少次结果都一样，不如早点收手并写下原因，而不是把 10 次额度跑完。
+       正常一次 START 到 L1() 为真只要 1 秒左右，4 次（≈16 秒）足够宽松。 */
+    private static final int GUARD_MAX_BLIND_TRIES = 4;
+
+    /* ---- 会话状态探测的三种结论 ----
+       L1()/s1() 都在主 dex，只能反射调用。查找失败时绝不能永久缓存失败态：
+       一旦永久失败，会话状态就永远读成「没连」，守护就会在会话其实正常的
+       时候也每 4 秒补发一次 START，把正在建立的会话反复打断。改成失败后隔
+       LINK_RETRY_MS 再查一次，并且把「查不到」当成独立结论报给调用方，
+       由守护直接放弃补发（见 guardTick）。 */
+    private static final long LINK_RETRY_MS = 5000L;
+    private static final int LINK_UNKNOWN = 0;
+    private static final int LINK_DOWN = 1;
+    private static final int LINK_UP = 2;
 
     /** boot 行最小间隔：{@code z0()} 在 onResume 也会调，避免刷屏。 */
     private static final long BOOT_TRACE_GAP_MS = 5000L;
@@ -174,9 +207,11 @@ public final class AutoConnectMode {
     /** 反射缓存：{@code c0.g(Context,String)} 把诊断写进 App 导出日志。 */
     private static volatile Method sLogMethod;
     private static volatile boolean sLogLookupDone;
-    /** 反射缓存：{@code WirelessCarPlayService.L1()}。 */
+    /** 反射缓存：{@code WirelessCarPlayService.L1()}（服务在跑）。 */
     private static volatile Method sL1Method;
     private static volatile boolean sL1LookupDone;
+    /** 上次查找失败的时刻；失败后隔 {@link #LINK_RETRY_MS} 再查，不永久放弃。 */
+    private static volatile long sL1RetryAt;
 
     /** 串行化 remember/start，避免「手动点连接」与「等 WLAN 的线程」双启。 */
     private static final Object LOCK = new Object();
@@ -204,11 +239,14 @@ public final class AutoConnectMode {
     private static String sGuardAddr;
     private static boolean sGuardOn;
     private static int sGuardTries;
+    /** 本轮守护里是否<b>见过</b>会话真的活起来（L1() 为真）。见 {@link #GUARD_MAX_BLIND_TRIES}。 */
+    private static boolean sGuardSawService;
     private static long sGuardStartAt;
 
     /** 反射缓存：{@code WirelessCarPlayService.s1()}（running && ready）。 */
     private static volatile Method sS1Method;
     private static volatile boolean sS1LookupDone;
+    private static volatile long sS1RetryAt;
 
     private AutoConnectMode() {
     }
@@ -227,12 +265,13 @@ public final class AutoConnectMode {
             boolean currentWifi = handle != 0L;
             /* 手动了就以手动为准：取消还在等 WLAN 的轮询线程，否则它会在几百
                毫秒后再发一次 WIRELESS_START，和这次手动启动打架。
-               同时撤掉连接守护：用户自己点了连接，后台不该再补发第二次。 */
+               这里是<b>唯一</b>属于本方法的副作用——「撤掉连接守护 /
+               撤回否决窗口」属于「用户接管」语义，统一由 MainActivity.A0()
+               的钩子处理（它对四个入口一视同仁，也在启动失败时同样生效）。 */
             synchronized (LOCK) {
                 sWaitToken.incrementAndGet();
                 sWaitActive = false;
             }
-            cancelGuard(c, "manual-start");
             /* 同步落盘：apply() 只保证内存即时更新，冷启动是新进程，若用户在
                写完模式后立刻被强杀/崩溃，磁盘可能还没 flush，下次会读到旧模式。
                一次连接只写一次，commit() 的几毫秒开销可接受。 */
@@ -302,7 +341,7 @@ public final class AutoConnectMode {
             String addr = p.getString(KEY_ADDR, null);
             boolean hasAddr = addr != null && addr.length() > 0;
             boolean consent = consentAccepted(a);
-            boolean running = alreadyConnected();
+            boolean running = linkState() == LINK_UP;
             boolean wifiMode = p.getBoolean(KEY_MODE, false);
             long handle = currentWifiHandle(a);
 
@@ -342,7 +381,7 @@ public final class AutoConnectMode {
 
     /**
      * 本次是 WLAN 模式但此刻还没有可用的车机 WLAN：在后台线程里最多等
-     * {@link #WAIT_STEPS}×{@link #WAIT_STEP_MS} ≈ 6 秒，把 WLAN 等出来再启动。
+     * {@link #WAIT_STEPS}×{@link #WAIT_STEP_MS} ≈ 1.5 秒，把 WLAN 等出来再启动。
      *
      * <p>为什么必须后台等：{@code autoConnect()} 是从 {@code onCreate/onResume}
      * 的 {@code z0()} 调进来的，主线程不能睡。启动 service 用 Application Context，
@@ -413,7 +452,7 @@ public final class AutoConnectMode {
                 log(app, "wait cancelled at step=" + step + " (manual start took over)");
                 return;
             }
-            if (alreadyConnected()) {
+            if (linkState() == LINK_UP) {
                 log(app, "wait cancelled at step=" + step + " (session already running)");
                 return;
             }
@@ -436,8 +475,8 @@ public final class AutoConnectMode {
             log(app, "wait hit WLAN after " + ((step + 1) * WAIT_STEP_MS) + "ms"
                     + " handle=" + handle);
             /* 等待本身就是去重手段（任意时刻只有一个等待线程），这里不再吃
-               8 秒节流窗口：否则「等 6 秒拿到的 WLAN」会被自己上一次启动的
-               时间戳挡掉，用户看到的是「等了 6 秒什么都没发生」。 */
+               8 秒节流窗口：否则「等 1.5 秒拿到的 WLAN」会被自己上一次启动的
+               时间戳挡掉，用户看到的是「等了 1.5 秒什么都没发生」。 */
             start(app, address, handle, "wlan-after-wait", false, token);
         } else {
             log(app, "wait timeout after " + (WAIT_STEPS * WAIT_STEP_MS) + "ms"
@@ -470,15 +509,28 @@ public final class AutoConnectMode {
                               boolean enforceGap, int token) {
         String outcome = "unknown";
         Intent it = null;
+        /* 两件「锁外该做的事」提前做掉：
+           1) prefs 读取——首次 getSharedPreferences 会读磁盘，而用户点连接时的
+              remember() 要抢同一把锁，别让人等磁盘；
+           2) 会话状态探测——反射 invoke，同样不该在锁里。
+           由此换来锁内只有内存判断，与类注释里的承诺一致。 */
+        boolean fill = false;
+        try {
+            fill = prefs(c).getBoolean("fill_display_" + addr, false);
+        } catch (Throwable ignored) {
+            /* 读不到就按 false 处理，不影响连接本身 */
+        }
+        boolean linked = linkState() == LINK_UP;
+        long now = SystemClock.elapsedRealtime();
         synchronized (LOCK) {
             if (token != NO_TOKEN && sWaitToken.get() != token) {
                 outcome = "cancelled-superseded";
-            } else if (alreadyConnected()) {
+            } else if (linked) {
                 /* 等待期间用户可能已经手动连上；再判一次，避免双启把正在建立的
                    会话打断（service 对重复 START 没有幂等保护）。 */
                 outcome = "skipped-running";
             } else if (enforceGap && sStarted
-                    && SystemClock.elapsedRealtime() - sLastStartAt < MIN_START_GAP_MS) {
+                    && now - sLastStartAt < MIN_START_GAP_MS) {
                 /* onResume 会反复调 autoConnect()，而 service 从「已发出 START」
                    到「L1() 为真」之间有几百毫秒空档，不拦就会连发两三次 START。 */
                 outcome = "skipped-throttled";
@@ -487,12 +539,16 @@ public final class AutoConnectMode {
                         .setClassName(c, SERVICE_CLS)
                         .setAction(ACTION_START)
                         .putExtra(EXTRA_ADDR, addr)
-                        .putExtra(EXTRA_FILL,
-                                prefs(c).getBoolean("fill_display_" + addr, false));
+                        .putExtra(EXTRA_FILL, fill);
                 if (handle != 0L) {
                     it.putExtra(EXTRA_USE, true);
                     it.putExtra(EXTRA_HANDLE, handle);
                 }
+                /* 节流时间戳在锁内【预占】：主线程的 onResume 与等 WLAN 的线程
+                   可能同时走到这里，只靠「锁外再赋值」两者都能通过检查，会发两次
+                   START。失败时用 rollbackStart 撤回（见下）。 */
+                sStarted = true;
+                sLastStartAt = now;
                 outcome = "starting";
             }
         }
@@ -505,16 +561,15 @@ public final class AutoConnectMode {
                 /* 这条启动绕过了 MainActivity.A0()（那里会把「待拉起 Car+」置位），
                    补一次，否则会话连上后车机黑屏、用户还得在 App 里点一下。 */
                 CarPlusAuto.markPending(c, reason);
-                /* 只有真的发出去了才计时；失败（后台限制 / 权限）不占节流窗口，
-                   下一次 onResume 还能立刻重试。sStarted 用来区分「从没启动过」
-                   与「开机后刚过几毫秒」（elapsedRealtime 从 0 起算）。 */
-                sStarted = true;
-                sLastStartAt = SystemClock.elapsedRealtime();
             } catch (SecurityException e) {
+                /* 失败（后台限制 / 权限）不占节流窗口：撤回锁内的预占，
+                   下一次 onResume 还能立刻重试。 */
+                rollbackStart(now);
                 outcome = "blocked:" + e.getClass().getSimpleName();
             } catch (RuntimeException e) {
                 /* Android 12+ 的后台启动限制抛 ForegroundServiceStartNotAllowedException
                    （IllegalStateException 子类），名字本身已足够说明问题。 */
+                rollbackStart(now);
                 outcome = "failed:" + e.getClass().getSimpleName();
             }
         }
@@ -523,7 +578,7 @@ public final class AutoConnectMode {
                 + " mode=" + (handle != 0L ? "wlan" : "bt-wait")
                 + " handle=" + handle
                 + " reason=" + reason
-                + " fill=" + (it == null ? "?" : String.valueOf(it.getBooleanExtra(EXTRA_FILL, false))));
+                + " fill=" + fill);
         /* 真的发出去了，就把守护挂上：它负责在「几秒后发现根本没人连」时补发，
            不再指望界面的下一次 onResume。
            被节流 / 被「会话在收尾」挡掉同样要挂——那两种情况下什么都没发出去，
@@ -535,22 +590,42 @@ public final class AutoConnectMode {
         }
     }
 
+    /**
+     * 撤回 {@link #start} 在锁内预占的节流时间戳。
+     *
+     * <p>只有「预占的还是自己那一笔」才撤（{@code stamp} 相等）：并发情况下另一线程
+     * 可能已经重新预占，撤别人的会让节流失效。失败后 {@code sStarted} 归零，
+     * 下一次 onResume 不会被自己的时间戳挡住。</p>
+     */
+    private static void rollbackStart(long stamp) {
+        synchronized (LOCK) {
+            if (sLastStartAt == stamp) {
+                sStarted = false;
+                sLastStartAt = 0L;
+            }
+        }
+    }
+
     /* ===================== 连接守护 ===================== */
 
     /**
-     * 挂上一个短窗口的后台守护：不依赖界面刷新，每 {@link #GUARD_INTERVAL_MS} 看一眼。
-     *
-     * <p>为什么需要它：{@link #autoConnect} 只在 {@code z0()}（onCreate/onResume）里跑一次，
-     * 那一刻若会话还在收尾（{@code L1()} 仍真）或吃到 8 秒节流，就直接 return 了，
-     * 之后再没有第二次机会——用户停在首页不动时只能干等。而 CarDroid 那一侧的做法是
-     * 把能力在后台持续保留、由后台盯着连接，不靠界面。</p>
-     *
-     * <p>停下来的条件（任一命中即收手，绝不无限重试）：连好了、用户断开（否决窗口）、
-     * 用户手动接管、自动连接被关掉、45 秒窗口到期、10 次上限。</p>
+     * 挂守护（{@code smali} 调用点用，reason 固定 {@code receiver}）。
+     * 完整语义见 {@link #startGuard}。
      */
-    /** 供 smali 调用点（开机 / ACL 广播）挂守护，省掉传 reason 的寄存器约束。 */
     public static void guard(Context c, String addr) {
         startGuard(c, addr, "receiver");
+    }
+
+    /** 同上，由调用方给出自己的 reason（伴侣唤醒与开机广播要能分开看）。 */
+    public static void guard(Context c, String addr, String reason) {
+        startGuard(c, addr, reason);
+    }
+
+    /** 守护是否正在跑。{@code Dashboard} 用它决定这一轮要不要让位。 */
+    public static boolean isGuarding() {
+        synchronized (LOCK) {
+            return sGuardOn;
+        }
     }
 
     /**
@@ -570,8 +645,27 @@ public final class AutoConnectMode {
         return sStarted && SystemClock.elapsedRealtime() - sLastStartAt < ms;
     }
 
+    /**
+     * 挂上一个短窗口的后台守护：不依赖界面刷新，每 {@link #GUARD_INTERVAL_MS} 看一眼。
+     *
+     * <p>为什么需要它：{@link #autoConnect} 只在 {@code z0()}（onCreate/onResume）里跑一次，
+     * 那一刻若会话还在收尾（{@code L1()} 仍真）或吃到 8 秒节流，就直接 return 了，
+     * 之后再没有第二次机会——用户停在首页不动时只能干等。而 CarDroid 那一侧的做法是
+     * 把能力在后台持续保留、由后台盯着连接，不靠界面。</p>
+     *
+     * <p>停下来的条件（任一命中即收手，绝不无限重试）：连好了、用户断开（否决窗口）、
+     * 用户手动接管、自动连接被关掉、45 秒窗口到期、10 次上限、
+     * 连续补发却始终没有活会话（{@link #GUARD_MAX_BLIND_TRIES}）、
+     * 探测不到会话状态（{@link #LINK_UNKNOWN}）。</p>
+     *
+     * <p>已经在守时不重置窗口：否则每次 onResume 都会把 45 秒续上，等于无限重试。</p>
+     */
     private static void startGuard(Context c, String addr, String reason) {
         if (c == null || addr == null || addr.length() == 0) {
+            /* 静默返回会让「守护为什么没起来」变得不可查，留一行。 */
+            if (c != null) {
+                log(c, "guard skipped: no target addr (reason=" + reason + ")");
+            }
             return;
         }
         boolean already;
@@ -582,11 +676,11 @@ public final class AutoConnectMode {
             if (!already) {
                 sGuardOn = true;
                 sGuardTries = 0;
+                sGuardSawService = false;
                 sGuardStartAt = SystemClock.elapsedRealtime();
             }
         }
         if (already) {
-            /* 已经在守：不重置窗口，否则每次 onResume 都把 45 秒续上，等于无限重试 */
             return;
         }
         log(c, "guard start reason=" + reason
@@ -608,6 +702,7 @@ public final class AutoConnectMode {
             }
             sGuardOn = false;
             sGuardTries = 0;
+            sGuardSawService = false;
             sGuardCtx = null;
             sGuardAddr = null;
         }
@@ -623,6 +718,7 @@ public final class AutoConnectMode {
         String addr;
         int tries;
         long startAt;
+        boolean sawService;
         synchronized (LOCK) {
             if (!sGuardOn) {
                 return;
@@ -631,6 +727,7 @@ public final class AutoConnectMode {
             addr = sGuardAddr;
             tries = sGuardTries;
             startAt = sGuardStartAt;
+            sawService = sGuardSawService;
         }
         if (c == null || addr == null) {
             cancelGuard(c, "no-target");
@@ -651,6 +748,8 @@ public final class AutoConnectMode {
             cancelGuard(c, "user-disconnected");
             return;
         }
+        /* 守护只服务于「自动连接」：用户关掉总开关就收手。
+           手动重连走 Dashboard 自己的节奏，不依赖这里。 */
         if (!prefs(c).getBoolean(KEY_AUTO, false)) {
             cancelGuard(c, "auto-off");
             return;
@@ -659,9 +758,28 @@ public final class AutoConnectMode {
             cancelGuard(c, "connected");
             return;
         }
-        if (alreadyConnected()) {
-            /* 会话正在建立或收尾。这时候补发 START 会把它打断，不如等下一轮。 */
+        int link = linkState();
+        if (link == LINK_UNKNOWN) {
+            /* 探测不到会话状态就不补发：补发可能打断正在建立的会话，
+               而「什么都不做」最坏只是这次自动连接没成功。窗口到期后会自然收手。 */
             GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
+            return;
+        }
+        if (link == LINK_UP) {
+            /* 会话正在建立或收尾。这时候补发 START 会把它打断，不如等下一轮。
+               同时记下「START 确实生效过」，让下面的盲发上限不误判。 */
+            if (!sawService) {
+                synchronized (LOCK) {
+                    sGuardSawService = true;
+                }
+            }
+            GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
+            return;
+        }
+        /* 补发了这么多次却没见过任何活会话：START 根本没生效（后台启动被拦 /
+           地址失效）。再发下去只是重复失败，收手并把原因写清楚。 */
+        if (!sawService && tries >= GUARD_MAX_BLIND_TRIES) {
+            cancelGuard(c, "no session after " + tries + " tries");
             return;
         }
         /* 自节流：上一次 START 才发出不到 2.5 秒，服务可能还在冷启动，
@@ -690,12 +808,16 @@ public final class AutoConnectMode {
      *
      * <p>用 s1 而不是 L1 判断「连好了」：L1 只是「服务在跑」，从发出 START 到真的能出画面
      * 之间还有一段；那一段里补发 START 会打断正在建立的会话。</p>
+     *
+     * <p>查不到就返回 false（=「还没就绪」），由 {@link #linkState} 再决定要不要补发；
+     * 查找失败同样只退避 {@link #LINK_RETRY_MS}，不永久放弃。</p>
      */
     private static boolean sessionReady() {
         try {
             Method m = sS1Method;
             if (m == null) {
-                if (sS1LookupDone) {
+                long now = SystemClock.elapsedRealtime();
+                if (sS1LookupDone && now - sS1RetryAt < LINK_RETRY_MS) {
                     return false;
                 }
                 m = Class.forName(SERVICE_CLS).getMethod("s1");
@@ -705,6 +827,7 @@ public final class AutoConnectMode {
             Object r = m.invoke(null);
             return r instanceof Boolean && ((Boolean) r).booleanValue();
         } catch (Throwable t) {
+            sS1RetryAt = SystemClock.elapsedRealtime();
             sS1LookupDone = true;
             return false;
         }
@@ -817,28 +940,38 @@ public final class AutoConnectMode {
     }
 
     /**
-     * 反射 {@code WirelessCarPlayService.L1()}；拿不到就当作「未连接」。
+     * 反射 {@code WirelessCarPlayService.L1()}，返回 {@link #LINK_UP} /
+     * {@link #LINK_DOWN} / {@link #LINK_UNKNOWN}。
      *
-     * <p>等待线程每 750ms 调一次，必须缓存 {@code Method}：每次 {@code Class.forName}
-     * + {@code getMethod} 都要走一遍类解析，8 次一轮没必要。查找失败也缓存失败态，
-     * 否则每次都会重新抛一次 {@code ClassNotFoundException}。</p>
+     * <p>为什么是三态而不是布尔：{@code L1()} 在主 dex，只能反射。反射失败时
+     * 若返回 false（「没连接」），调用方会把「查不到」当成「没连」，守护于是每 4 秒
+     * 补发一次 START，把正在建立的会话反复打断。所以把「查不到」单独作为一种结论
+     * 交给调用方处理（守护遇到它就只等待、不补发）。</p>
+     *
+     * <p>查找失败后隔 {@link #LINK_RETRY_MS} 再查，不永久缓存失败态：
+     * 永久失败会让上面那个危险路径变成常态。</p>
      */
-    private static boolean alreadyConnected() {
+    private static int linkState() {
         try {
             Method m = sL1Method;
             if (m == null) {
-                if (sL1LookupDone) {
-                    return false;
+                long now = SystemClock.elapsedRealtime();
+                if (sL1LookupDone && now - sL1RetryAt < LINK_RETRY_MS) {
+                    return LINK_UNKNOWN;
                 }
                 m = Class.forName(SERVICE_CLS).getMethod("L1");
                 sL1Method = m;
                 sL1LookupDone = true;
             }
             Object r = m.invoke(null);
-            return r instanceof Boolean && ((Boolean) r).booleanValue();
+            if (!(r instanceof Boolean)) {
+                return LINK_UNKNOWN;
+            }
+            return ((Boolean) r).booleanValue() ? LINK_UP : LINK_DOWN;
         } catch (Throwable t) {
+            sL1RetryAt = SystemClock.elapsedRealtime();
             sL1LookupDone = true;
-            return false;
+            return LINK_UNKNOWN;
         }
     }
 

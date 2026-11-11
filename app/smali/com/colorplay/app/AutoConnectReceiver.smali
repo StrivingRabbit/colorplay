@@ -173,9 +173,11 @@
 
     # 1.0.4-beta.10: 开机 / ACL 连接这条路同样只有一次机会——发出去若没人连上，
     # 原来只能干等用户开 App。挂上短窗口守护，让后台自己补发（v2 此刻仍是地址）。
+    # 1.0.4-beta.11: noteStart 与 guard 用同一个 reason，日志里不再出现
+    # 「上报 receiver、守护也记 receiver」这种看不出是谁发起的巧合。
     const-string v4, "receiver"
     invoke-static {v4}, Lcom/colorplay/app/AutoConnectMode;->noteStart(Ljava/lang/String;)V
-    invoke-static {p1, v2}, Lcom/colorplay/app/AutoConnectMode;->guard(Landroid/content/Context;Ljava/lang/String;)V
+    invoke-static {p1, v2, v4}, Lcom/colorplay/app/AutoConnectMode;->guard(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V
 
     goto :cond_return
 

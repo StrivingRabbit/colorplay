@@ -139,9 +139,10 @@ public final class CarCompanionDeviceService extends CompanionDeviceService {
             startForegroundService(intent);
             /* 伴侣设备唤醒属于本 App 发起的连接，补记「连上后自动进 Car+」意图。 */
             CarPlusAuto.markPending(this, "companion-wake");
-            /* 1.0.4-beta.10: 同样只有一次机会，挂守护让后台自己补发。 */
+            /* 1.0.4-beta.10: 同样只有一次机会，挂守护让后台自己补发。
+               reason 用 companion，和开机广播（receiver）分开，日志能看出是谁发起的。 */
             AutoConnectMode.noteStart("companion");
-            AutoConnectMode.guard(this, addr);
+            AutoConnectMode.guard(this, addr, "companion");
             Log.i(TAG, "companion wake -> startForegroundService " + addr);
         } catch (RuntimeException e) {
             // 后台启动限制（ForegroundServiceStartNotAllowedException 等）：需用户打开 app。

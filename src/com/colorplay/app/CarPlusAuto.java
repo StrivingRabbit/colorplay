@@ -156,23 +156,29 @@ public final class CarPlusAuto {
      */
     public static void markPending(Context c, String reason) {
         boolean vetoed;
+        boolean fresh = false;
         synchronized (LOCK) {
             long now = SystemClock.elapsedRealtime();
             vetoed = sVetoAt != 0L && now - sVetoAt < VETO_MS;
             if (!vetoed) {
+                /* 「新意图」才重算补 arm 额度：守护每 4 秒重发一次 START 都会走到
+                   这里，若每次都把 sArmCount 归零，MAX_ARM_PER_ACTIVITY
+                   这条护栏等于不存在。沿用旧意图时保留计数。
+                   sOwned 也不重置：上一轮 arm 置的 g 若还在，那它仍然是「我们的」，
+                   下一次 arm 不能把它误判成「用户点车机置的」而丢掉新意图。 */
+                fresh = !sWant;
                 sWant = true;
                 sWantAt = now;
-                /* 不重置 sOwned：上一轮 arm 置的 g 若还在，那它仍然是「我们的」，
-                   下一次 arm 不能把它误判成「用户点车机置的」而丢掉新意图。
-                   sArmCount 归零是给这次新意图一份新额度。 */
-                sArmCount = 0;
-                sArmInstance = NO_INSTANCE;
+                if (fresh) {
+                    sArmCount = 0;
+                    sArmInstance = NO_INSTANCE;
+                }
             }
         }
         if (vetoed) {
             log(c, "mark vetoed (user just disconnected) reason=" + reason);
         } else {
-            log(c, "mark reason=" + reason);
+            log(c, "mark reason=" + reason + (fresh ? "" : " (refresh)"));
         }
     }
 
@@ -359,8 +365,11 @@ public final class CarPlusAuto {
                            这里不能反着来，等他确认完（f 变 false）再补。 */
                         msg = null;
                     } else if (g.getBoolean(a)) {
-                        msg = sOwned
-                                ? "kept: already armed by us count=" + sArmCount + " age=" + age + "ms"
+                        /* 已经置位：别人置的（用户点车机 / 从 Bundle 恢复）就让位；
+                           自己置的保持静默——这个 tick 每 800ms 一次，落一行
+                           「kept」等于持续刷日志文件，而 tick() 的状态行里
+                           pending=true 已经说明它挂着。 */
+                        msg = sOwned ? null
                                 : dropLocked("already armed by native path; pending dropped");
                     } else {
                         int inst = System.identityHashCode(a);

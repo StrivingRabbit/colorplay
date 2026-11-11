@@ -100,6 +100,15 @@ public final class Dashboard {
     private static final long[] AUTO_RETRY_GAPS = {4000L, 8000L, 15000L, 25000L};
     private static final int AUTO_RETRY_MAX = AUTO_RETRY_GAPS.length;
 
+    /* startConnect() 的结果码。以前只返回 boolean，于是「服务已在跑」「没选车机」
+       「启动被系统拦掉」全都被显示成「未选择车机，请先在连接页选择」——用户明明
+       选了车机却看到这句，会以为是 App 丢了配置。原因必须分开显示。 */
+    private static final int CONNECT_OK = 0;
+    private static final int CONNECT_NO_ACTIVITY = 1;
+    private static final int CONNECT_NO_ADDR = 2;
+    private static final int CONNECT_ALREADY_RUNNING = 3;
+    private static final int CONNECT_FAILED = 4;
+
     /** 第 n 次重试之后该等多久（超出数组长度就用最后一档）。 */
     private long retryGapFor(int count) {
         int i = count < 0 ? 0 : count;
@@ -643,6 +652,12 @@ public final class Dashboard {
         if (!broken) {
             return;
         }
+        /* 后台连接守护在跑时整轮让位：它正在按 4 秒节奏补发同一件事，
+           两边同时跑只会互相打断，还会把重试次数各算一遍。
+           守护最长 45 秒，收手之后这里立刻接手。 */
+        if (AutoConnectMode.isGuarding()) {
+            return;
+        }
         SharedPreferences ui = uiPrefs();
         if (ui == null || !ui.getBoolean("auto_reconnect", true)) {
             return;
@@ -667,21 +682,40 @@ public final class Dashboard {
             setTextIfChanged(tvRetryHint, "已自动重试 " + limit + " 次，请手动重连");
             return;
         }
-        if (startConnect(false)) {
+        int code = startConnect(false);
+        if (code == CONNECT_OK) {
             autoRetryCount++;
             setTextIfChanged(tvRetryHint, "自动重连中… (" + autoRetryCount + "/" + limit + ")");
+        } else if (code == CONNECT_ALREADY_RUNNING) {
+            /* 服务已经起来了，只是还没就绪。这不是失败，不消耗重试次数。 */
+            setTextIfChanged(tvRetryHint, "连接进行中…");
         } else {
-            setTextIfChanged(tvRetryHint, "暂时无法自动重连，请手动连接");
+            setTextIfChanged(tvRetryHint, connectFailHint(code));
         }
     }
 
     private void manualRetry() {
-        if (startConnect(true)) {
+        int code = startConnect(true);
+        if (code == CONNECT_OK) {
             lastAutoRetryAt = SystemClock.elapsedRealtime();
             autoRetryCount = 0;
             setTextIfChanged(tvRetryHint, "已重新发起连接…");
-        } else {
-            setTextIfChanged(tvRetryHint, "未选择车机，请先在连接页选择");
+            return;
+        }
+        setTextIfChanged(tvRetryHint, connectFailHint(code));
+    }
+
+    /** 把 {@code startConnect} 的结果码翻成用户能看懂的一句话。 */
+    private static String connectFailHint(int code) {
+        switch (code) {
+            case CONNECT_NO_ADDR:
+                return "未选择车机，请先在连接页选择";
+            case CONNECT_ALREADY_RUNNING:
+                return "连接已在进行中，请稍候…";
+            case CONNECT_NO_ACTIVITY:
+                return "界面已关闭，请在 App 内重试";
+            default:
+                return "发起连接失败，请稍后重试";
         }
     }
 
@@ -693,20 +727,22 @@ public final class Dashboard {
      *               车机一直黑着，看起来像「重连特别慢」。
      *               自动重连（{@code autoReconnectTick}）必须传 {@code false}：
      *               那条路径正是否决窗口要挡的对象。
+     * @return {@code CONNECT_*} 结果码；调用方据此显示正确的原因，
+     *         不能再把「服务已在跑」说成「未选择车机」。
      */
-    private boolean startConnect(boolean byUser) {
+    private int startConnect(boolean byUser) {
         try {
             Activity a = activity;
             if (a == null || a.isFinishing() || a.isDestroyed()) {
-                return false;
+                return CONNECT_NO_ACTIVITY;
             }
             SharedPreferences ui = uiPrefs();
             if (ui == null) {
-                return false;
+                return CONNECT_FAILED;
             }
             String addr = ui.getString("selected_address", null);
             if (addr == null || addr.length() == 0) {
-                return false;
+                return CONNECT_NO_ADDR;
             }
             Class<?> svc = sSvcClass;
             if (svc == null) {
@@ -725,7 +761,7 @@ public final class Dashboard {
             if (alive != null) {
                 Object r = alive.invoke(null);
                 if (r instanceof Boolean && ((Boolean) r).booleanValue()) {
-                    return false;
+                    return CONNECT_ALREADY_RUNNING;
                 }
             }
             android.content.Intent it = new android.content.Intent();
@@ -739,16 +775,20 @@ public final class Dashboard {
             a.startForegroundService(it);
             /* 告知 AutoConnectMode：START 是这里发的，让它的守护自节流别马上再补一发。 */
             AutoConnectMode.noteStart("dashboard");
-            /* 用户主动点的重连：撤回否决窗口，这次连上就该弹。 */
+            /* 用户主动点的重连：撤回否决窗口，这次连上就该弹。
+               同时撤掉后台连接守护——它和 A0()（列表点车机）是同一种「用户接管」，
+               不撤的话守护可能在 4 秒后对着刚起来的会话再补发一次 START。
+               两个用户入口必须做同样的事，只做一个就会漏。 */
             if (byUser) {
+                AutoConnectMode.cancelGuard(a, "dashboard-manual");
                 CarPlusAuto.clearVeto(a, "manual-reconnect");
             }
             /* 本 App 发起的重连绕过了 A0()，补记「连上后自动进 Car+」的意图；
                放在 startForegroundService 之后，启动失败不留僵尸意图。 */
             CarPlusAuto.markPending(a, "dashboard-reconnect");
-            return true;
+            return CONNECT_OK;
         } catch (Throwable t) {
-            return false;
+            return CONNECT_FAILED;
         }
     }
 

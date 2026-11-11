@@ -412,6 +412,19 @@
     # the Activity (Context). Read-only w.r.t. the Intent in p1.
     invoke-static {p0, v1, v2}, Lcom/colorplay/app/AutoConnectMode;->remember(Landroid/content/Context;J)V
 
+    # 1.0.4-beta.11: 「用户接管」的三件事必须放在 startForegroundService 之前 ——
+    #   1) 让补位类交出「待进 Car+」意图，避免它在过期时把这里马上要置的 g 当成
+    #      自己的回收掉；
+    #   2) 撤掉后台连接守护，否则它会在几秒后补发一次 START 打断这条手动连接；
+    #   3) 撤回断开后的否决窗口，否则这次连上之后不自动进 Car+，车机一直黑着。
+    # 放在启动之前是因为启动本身会抛异常（后台启动限制 / 组件问题），一旦抛出去
+    # 就跳到 :catch_0，后面这些清理全被跳过，会留下「守护还在补发 + 否决窗口还在
+    # 挡」的脏状态。v0 在此处空闲（后面 iget-wide v0 会重新赋值），.locals 6 足够。
+    const-string v0, "manual-device"
+    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->onNativeArm(Landroid/app/Activity;)V
+    invoke-static {p0, v0}, Lcom/colorplay/app/AutoConnectMode;->cancelGuard(Landroid/content/Context;Ljava/lang/String;)V
+    invoke-static {p0, v0}, Lcom/colorplay/app/CarPlusAuto;->clearVeto(Landroid/content/Context;Ljava/lang/String;)V
+
     .line 74
     invoke-virtual {p0, p1}, Landroid/content/Context;->startForegroundService(Landroid/content/Intent;)Landroid/content/ComponentName;
 
@@ -419,18 +432,6 @@
     .line 76
     .line 77
     iput-boolean v3, p0, Lcom/colorplay/app/MainActivity;->g:Z
-
-    # 1.0.4-beta.9: 用户手动点了车机（这里刚置 g=true 并发启动），原生路径接管，
-    # 让补位类交出「待进 Car+」意图，避免过期时把这里刚置的 g 当成自己的回收掉。
-    invoke-static {p0}, Lcom/colorplay/app/CarPlusAuto;->onNativeArm(Landroid/app/Activity;)V
-
-    # 1.0.4-beta.10: 用户手动点了车机 —— 撤掉后台「连接守护」与断开后的否决窗口。
-    # 不撤的话：守护会在几秒后补发一次 START 去打断这条手动连接；否决窗口会让
-    # 这次连上之后不自动进 Car+，车机一直黑着，看起来就是「重连特别慢」。
-    # v0 在此处空闲（后面 iget-wide v0 会重新赋值），.locals 6 足够。
-    const-string v0, "manual-device"
-    invoke-static {p0, v0}, Lcom/colorplay/app/AutoConnectMode;->cancelGuard(Landroid/content/Context;Ljava/lang/String;)V
-    invoke-static {p0, v0}, Lcom/colorplay/app/CarPlusAuto;->clearVeto(Landroid/content/Context;Ljava/lang/String;)V
 
     .line 78
     .line 79

@@ -16,6 +16,58 @@
 
 ---
 
+# ColorPlay 1.0.4-beta.11 更新日志
+
+版本：1.0.4-beta.11（versionCode 1000411）
+更新日期：2026-11-11
+基线：**1.0.4-beta.10**
+性质：**两轮复盘的缺陷修复**。不加新功能，只修 beta.10 留下的坑和逻辑不清的地方。
+
+## 一、第一轮：beta.10 自身的缺陷
+
+| # | 位置 | 问题 | 改法 |
+|---|---|---|---|
+| 1 | `AutoConnectMode.start()` | 在 `synchronized(LOCK)` 里调 `prefs(...)`。首次 `getSharedPreferences` 会读磁盘，而用户点连接时的 `remember()` 要抢同一把锁——**违反本类自己写的「锁内不落盘」** | `fill` 与状态探测都提前到锁外，锁内只剩内存判断 |
+| 2 | 同上 | `sStarted/sLastStartAt` 在锁**外**赋值。主线程 onResume 与等 WLAN 的线程可能同时判定「可发」，各发一次 START | 锁内预占时间戳，`startForegroundService` 失败用 `rollbackStart()` 撤回 |
+| 3 | `linkState()`（原 `alreadyConnected`） | 反射查找失败被**永久缓存**。一旦失败，会话状态永远读成「没连」，守护就会在会话其实正常时每 4 秒补发一次 START，把正在建立的会话反复打断 | 改成三态（UP / DOWN / UNKNOWN），失败只退避 5 秒再查；守护遇到 UNKNOWN 只等待、不补发 |
+| 4 | `guardTick()` | 守护只有「45 秒 / 10 次」两个上限。若 START 根本没生效（后台启动被拦），它会空跑满 10 次 | 新增「连续补发却一次没见过活会话」判定：4 次即收手，日志写 `no session after N tries` |
+| 5 | `Dashboard.startConnect()` | 只返回 boolean，「服务已在跑」「没选车机」「启动被拦」全被显示成**「未选择车机，请先在连接页选择」**——用户明明选了车机 | 改返回结果码（`CONNECT_*`），四种原因四句话 |
+| 6 | `remember()` | 顺带 `cancelGuard()`，职责越界；`A0()` 里又调了一次，日志出现两条 `guard stop`（第二条空转） | `remember` 只做持久化与取消等待线程；撤守护归 `A0()` 的钩子统一做 |
+| 7 | 两套重连引擎 | 守护（后台 4 秒）与 Dashboard（界面 4/8/15/25 秒）各跑各的，只靠 3 秒时间戳互相让位 | 新增 `isGuarding()`：**守护在跑时 Dashboard 整轮跳过**，分工写进类注释 |
+| 8 | `CarPlusAuto.markPending()` | 每次调用都把补 arm 额度归零。守护每 4 秒重发一次 START 会走到这里，`MAX_ARM_PER_ACTIVITY=3` 这条护栏等于不存在 | 只有「新建意图」才重置额度，刷新沿用旧计数 |
+| 9 | `CarPlusAuto.arm()` | `kept: already armed by us` 每 800ms 落一次盘（`c0.g` 是同步文件追加） | 自己置位时保持静默，交给 `tick()` 的状态行 |
+| 10 | `MainActivity.A0()` | 「用户接管」三件事（`onNativeArm` / `cancelGuard` / `clearVeto`）排在 `startForegroundService` **之后**。启动一抛异常就全部跳过，留下「守护还在补发 + 否决窗口还在挡」的脏状态 | 三件事提到启动之前 |
+| 11 | `Dashboard.startConnect(byUser)` | 用户点「重新连接」撤了否决窗口，却**没撤守护**——和列表点车机（`A0`）不是同一套动作 | 补 `cancelGuard("dashboard-manual")` |
+| 12 | `guard()` / `noteStart()` | reason 写死 `receiver`，伴侣唤醒也记成 receiver | 加 `guard(Context,String,String)` 重载 |
+| 13 | 注释 | 类注释、`waitForWlan` 注释仍写「等 6 秒」，实际 1.5 秒 | 全部对齐，并注明 beta.6~beta.9 才是 6 秒 |
+
+## 二、第二轮：改完再看一遍，补的两处
+
+14. **守护的盲发上限位置**：判定必须放在 `LINK_UP` 分支**之后**——会话正在建立时要先记下
+    「START 确实生效过」，否则慢一点的冷启动会被误判成「没生效」而提前收手。
+15. **`rollbackStart()` 只撤自己那一笔**：按时间戳比对，并发下别的线程重新预占过就不动它，
+    否则节流会被撤穿。
+
+## 三、日志怎么读（这一版新增/变化的行）
+
+| 行 | 含义 |
+|---|---|
+| `CONNSEL_autoConnect skipped-running` | 服务在跑，本次不再发 START |
+| `CONNSEL_guard start reason=...` | 守护已挂上 |
+| `CONNSEL_guard retry n=/age=/mode=` | 补发了一次 START |
+| `CONNSEL_guard stop reason=connected` | 连好了收手（`age` 就是这次从挂守护到出画面用了多久） |
+| `CONNSEL_guard stop reason=no session after N tries` | **START 发得出去但服务没起来**：查后台启动限制 / 「后台弹出界面」开关，不是网络问题 |
+| `CONNSEL_guard stop reason=user-disconnected` | 你点了断开，守护立刻停 |
+| `CARPLUS_AUTO mark reason=... (refresh)` | 意图被刷新（守护重发），不是新意图 |
+
+## 四、仍未做
+
+- 真车与盒子回归**一次都没做**；
+- 三个系统授权（通知使用权、使用情况访问、后台弹出界面）仍需手动开；
+- 断开 20 秒后若面板自动重连成功，仍会进 Car+（否决窗口只有 20 秒）。
+
+---
+
 # ColorPlay 1.0.4-beta.10 更新日志
 
 版本：1.0.4-beta.10（versionCode 1000410）
