@@ -131,7 +131,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.11";
+    public static final String BUILD_REV = "1.0.4-beta.12";
 
     private static final String TAG = "AutoConnectMode";
 
@@ -265,6 +265,8 @@ public final class AutoConnectMode {
     /** 本轮守护里是否<b>见过</b>会话真的活起来（L1() 为真）。见 {@link #GUARD_MAX_BLIND_TRIES}。 */
     private static boolean sGuardSawService;
     private static long sGuardStartAt;
+    /** 上一轮 tick 的判定结果：只在<b>变化</b>时打日志，否则 8 分钟能刷上百行。 */
+    private static String sGuardLastState;
 
     /** 反射缓存：{@code WirelessCarPlayService.s1()}（running && ready）。 */
     private static volatile Method sS1Method;
@@ -702,15 +704,25 @@ public final class AutoConnectMode {
 
     /* ---- q0 的「首次主动连接」延迟由这里决定 ----
        q0 里那个 postDelayed 是所有主动连接的起点：4 轮 × (1 ACTIVE + 2 RETRY +
-       1 DISCOVERY) = 16 次全部超时，把原生 recovery 一路推到 exhausted。
-       但它是原生的、不分发起方的，直接改成 8 分钟会把「用户手点车机」也一起拖慢
-       ——实测手点后 32 秒就能连上，绝不能等 8 分钟。
-       所以由这一层按发起方给出延迟：用户手点 → 4 秒（保持原行为）；
-       自动连接 / 开机 / 后台守护 → 8 分钟，让车机自己连进来（实测 27~80 秒）。
+       1 DISCOVERY)，每一轮都要耗一个约 7.7 秒的 page 超时。
+
+       <b>1.0.4-beta.12 把手动也从 4 秒推到 25 秒，依据是 19:24 那份日志：</b>
+       全篇 16 次主动连接 <b>0 次成功</b>，4 次连上的全部是车机主动连进来
+       （{@code RFCOMM_SELECTED_PEER_ACCEPTED}）；而「有拨号的两次」车机都是在
+       拨号超时后 <b>0.5 / 0.8 秒</b>才进来，「没拨号的两次」车机 5.8 / 12.6 秒就进来了。
+       这说明我们那次 page 正占着链路，车机的连入要等它放弃才被受理 ——
+       手点后第 4 秒就开拨，正好挡在车机最可能进来的那几秒里。
+       19:21 那次「点重新连接」白拨 45 秒（4 次 × 7.7s）车机一次没进来，
+       就是这个原因。
+
+       现在按发起方给出延迟：用户手点 → 25 秒（仍远小于车机开机需要的 60~80 秒，
+       但足以让车机先自己连进来）；自动连接 / 开机 / 后台守护 → 8 分钟。
+       兜底都还在，只是晚一点，不再抢在那 5~13 秒的窗口里。
 
        实现上用「最近一次用户手点的时刻」而不是布尔标志：服务在另一个执行时序里
        读这个值，布尔标志容易被随后的 start() 覆盖成 false，把用户的手点降级成
-       8 分钟。时间戳方案下，「手点后 60 秒内」天然生效，不依赖任何重置。 */
+       8 分钟。时间戳方案下，「手点后 60 秒内」天然生效，不依赖任何重置。
+       25 秒的延迟必须留在这个 60 秒窗口之内，否则读到的会是 8 分钟。 */
     private static volatile long sManualAt;
 
     /** 手点车机后多久之内仍按「用户主动」处理首次连接。 */
@@ -720,12 +732,15 @@ public final class AutoConnectMode {
     public static long firstHitDelayMs() {
         long at = sManualAt;
         if (at != 0L && SystemClock.elapsedRealtime() - at < MANUAL_FAST_WINDOW_MS) {
-            return FIRST_HIT_FAST_MS;
+            return FIRST_HIT_MANUAL_MS;
         }
         return FIRST_HIT_PASSIVE_MS;
     }
 
-    private static final long FIRST_HIT_FAST_MS = 4000L;
+    /* 手点：25 秒。不能再是 4 秒 —— 那个数字是「用户等不及」的妥协，
+       不是数据。车机正常进来只要 5.8~12.6 秒，4 秒开拨正好互相踩。
+       也不能给 8 分钟：万一这台车机哪天不主动连了，手点后要干等 8 分钟。 */
+    private static final long FIRST_HIT_MANUAL_MS = 25000L;
     private static final long FIRST_HIT_PASSIVE_MS = 480000L;
 
     /**
@@ -767,6 +782,7 @@ public final class AutoConnectMode {
                 sGuardTries = 0;
                 sGuardSawService = false;
                 sGuardStartAt = SystemClock.elapsedRealtime();
+                sGuardLastState = null;
             }
         }
         if (already) {
@@ -794,6 +810,7 @@ public final class AutoConnectMode {
             sGuardSawService = false;
             sGuardCtx = null;
             sGuardAddr = null;
+            sGuardLastState = null;
         }
         GUARD_HANDLER.removeCallbacks(GUARD_TASK);
         if (was && c != null) {
@@ -817,7 +834,7 @@ public final class AutoConnectMode {
            1) 清掉「车机恢复中」的计时 —— 用户不想等了、自己在操作，
               面板就不该继续显示「已等 N 秒」；
            2) 记下「用户手点」的时刻（{@link #sManualAt}）—— 这一次的首次主动
-              连接走 4 秒，不能跟着自动连接去等 8 分钟；
+              连接走 25 秒，不能跟着自动连接去等 8 分钟；
            3) 后续的自动重连也不该被那个 3 分钟窗口挡住。
            放在这里而不是各调用点，是为了让新加的入口天然继承这几条。 */
         if (c != null && reason != null && reason.contains("manual")) {
@@ -879,6 +896,7 @@ public final class AutoConnectMode {
            再没人重挂，要等用户下次切回 App 才重新开始。
            20 秒过后自然进入下面的 recovering 判断，继续等到车机冷启动结束。 */
         if (CarPlusAuto.isVetoed()) {
+            noteGuardState(c, "veto");
             GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
             return;
         }
@@ -889,6 +907,7 @@ public final class AutoConnectMode {
             return;
         }
         if (sessionReady()) {
+            noteGuardState(c, "connected");
             cancelGuard(c, "connected");
             return;
         }
@@ -897,11 +916,13 @@ public final class AutoConnectMode {
            窗口本身有 3 分钟，比守护的 8 分钟短，之后照样会接手补发。
            用 10 秒而不是 4 秒轮询：这段里反正什么都不做。 */
         if (recoveringFromUserStop(c)) {
+            noteGuardState(c, "recovering");
             GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_RECOVERY_POLL_MS);
             return;
         }
         int link = linkState();
         if (link == LINK_UNKNOWN) {
+            noteGuardState(c, "link-unknown");
             /* 探测不到会话状态就不补发：补发可能打断正在建立的会话，
                而「什么都不做」最坏只是这次自动连接没成功。窗口到期后会自然收手。
                这一轮按 LINK_RETRY_MS 等，别每 4 秒都去撞一次反射失败。
@@ -915,6 +936,7 @@ public final class AutoConnectMode {
         if (link == LINK_UP) {
             /* 会话正在建立或收尾。这时候补发 START 会把它打断，不如等下一轮。
                同时记下「START 确实生效过」，让下面的盲发上限不误判。 */
+            noteGuardState(c, "wait-up");
             if (!sawService) {
                 synchronized (LOCK) {
                     sGuardSawService = true;
@@ -932,6 +954,7 @@ public final class AutoConnectMode {
         /* 自节流：上一次 START 才发出不到 2.5 秒，服务可能还在冷启动，
            f1 没来得及置真。这一刻补发等于对同一个会话打两次 START。 */
         if (sStarted && now - sLastStartAt < GUARD_MIN_REISSUE_MS) {
+            noteGuardState(c, "throttled");
             GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
             return;
         }
@@ -950,6 +973,31 @@ public final class AutoConnectMode {
         /* enforceGap=false：守护本身就是节流（退避 2~30 秒），再吃 8 秒窗口会被自己挡掉。 */
         start(c, addr, handle, "guard-" + (tries + 1), false, NO_TOKEN);
         GUARD_HANDLER.postDelayed(GUARD_TASK, wait);
+    }
+
+    /**
+     * 守护每轮的判定结果，<b>只在变化时</b>打一行。
+     *
+     * <p>不加这个，守护在真机上完全不可观测：19:24 那份日志里
+     * {@code CONNSEL_guard start reason=skipped-running} 之后一行都没有，
+     * 既不能证明它还在 tick（主线程 Handler 被系统冻结？），也不能证明它
+     * 该收手而没收手。而「连上就收手」是守护唯一正确的出口 —— 那条路径
+     * 从来没有被真车日志证实过。</p>
+     *
+     * <p>8 分钟里状态通常只变一两次，不会刷屏；第一次 tick 必定打一行，
+     * 「守护到底活没活着」下次日志能直接回答。</p>
+     */
+    private static void noteGuardState(Context c, String state) {
+        String prev;
+        synchronized (LOCK) {
+            prev = sGuardLastState;
+            if (state.equals(prev)) {
+                return;
+            }
+            sGuardLastState = state;
+        }
+        /* 日志放锁外：c0.g 是同步文件追加。 */
+        log(c, "guard tick state=" + state + (prev == null ? "" : " from=" + prev));
     }
 
     /**

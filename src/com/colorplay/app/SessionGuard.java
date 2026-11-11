@@ -113,6 +113,10 @@ public final class SessionGuard {
     private static volatile int sTransportDrops;
     private static volatile boolean sPausedByUs;
     private static volatile long sPausedAt;
+    /** 最近一次「新建连接」的时刻，用来认出「旧传输收尾」而不是失败。 */
+    private static volatile long sLastLinkCreatedAt;
+    /** 新建连接后多久之内的 onSessionEnd 算换传输。实测这个间隔 < 5ms。 */
+    private static final long HANDOFF_GRACE_MS = 2000L;
 
     /** 不可变失败现场。落盘在守护线程，但数据必须在判定失败那一刻就固定下来。 */
     private static final class Failure {
@@ -181,6 +185,13 @@ public final class SessionGuard {
                 RING.addLast(line);
             }
 
+            /* 蓝牙→WiFi 换传输的起点。后面的 onSessionEnd 若紧跟着它发生，
+               那是旧传输收尾，不是会话失败（见 onSessionEnd 里的说明）。 */
+            if (line.contains("CONNECTION_CREATED")
+                    || line.contains("CARPLAY_CONTROL_CONNECTING")) {
+                sLastLinkCreatedAt = now;
+            }
+
             if (line.contains("RFCOMM_CONNECT_UNAVAILABLE")) {
                 sRfcommFailures++;
                 if (sRfcommFailures >= 3) {
@@ -217,6 +228,18 @@ public final class SessionGuard {
     /** 服务在会话真正结束时调用（{@code AudioRescue.onSessionEnd()} 转发）。 */
     public static void onSessionEnd() {
         try {
+            /* 蓝牙 → WiFi 换传输时，旧的蓝牙会话会正常结束一次，紧接着才有
+               CONNECTION_CREATED / CARPLAY_CONTROL_CONNECTING。那不是失败，
+               是握手的一步。真车日志 19:22:26.838 就在这里误报了一条
+               FAILURE_SNAPSHOT（2 秒后就连上了），把真问题埋在同一堆噪音里。
+               这里只忽略「刚刚才新建连接」的那一次结束：不判失败，也不
+               endSession()（否则会把正在建立的新会话的阶段打点一起清掉）。 */
+            long created = sLastLinkCreatedAt;
+            if (created > 0L
+                    && SystemClock.elapsedRealtime() - created < HANDOFF_GRACE_MS) {
+                emit("END_IGNORED reason=handoff 旧传输收尾，新连接已在建立中（不判失败）");
+                return;
+            }
             if (!sSucceeded) {
                 markFail("onSessionEnd before link ready");
             }
@@ -330,6 +353,7 @@ public final class SessionGuard {
         sDumped = false;
         sDumpPending = false;
         sFailure = null;
+        sLastLinkCreatedAt = 0L;
         sRecoveryEvents = 0;
         sRfcommFailures = 0;
         sTransportDrops = 0;
@@ -362,11 +386,19 @@ public final class SessionGuard {
         if (sDumped) {
             return;
         }
+        List<String> window = tailSnapshot();
+        /* 窗口为空 = 一行现场都拿不到，这份「失败快照」不含任何信息。
+           真车日志里正是这种情况：一次正常的蓝牙→WiFi 换传输打出
+           「FAILURE_SNAPSHOT reason=onSessionEnd before link ready stage=IDLE
+           lines=0 trace=」，读日志的人会以为那一次连不上，其实 2 秒后就连上了。
+           空窗口不占 sDumped —— 后面真有失败仍能落一份完整现场。 */
+        if (window.isEmpty()) {
+            return;
+        }
         sDumped = true;
         /* 必须当场定格：失败后 app 常常立刻重连，新会话的 begin() 会清空
            RING 并把 stage/计数器全部归零；而落盘在守护线程的下个 tick（≤1s）。
            若等到 dumpFailure() 再去读这些字段，拿到的就是新会话的空现场。 */
-        List<String> window = tailSnapshot();
         sFailure = new Failure(reason, sStage, sTransportDrops,
                 sRecoveryEvents, sRfcommFailures, window);
         sDumpPending = true;

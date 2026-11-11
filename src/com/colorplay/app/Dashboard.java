@@ -78,7 +78,7 @@ public final class Dashboard {
     private LinearLayout actionRow;
     private TextView tvRetryHint;
 
-    /* 自检卡片（1.0.4-beta.11）：一屏看清「装的是哪个包」和「三个必要开关」。
+    /* 自检卡片（1.0.4-beta.11 起）：一屏看清「装的是哪个包」和「三个必要开关」。
        背景：用户连续三次发来的日志里两次装的是旧包；三个开关（通知使用权 /
        使用情况访问 / 后台弹出界面）每次重装都可能被系统重置，缺任何一个都
        只是静默降级，日志里看不出来。这里把它们摆到界面上。 */
@@ -1032,18 +1032,23 @@ public final class Dashboard {
             it.putExtra("fill_display", ui.getBoolean("fill_display_" + addr, false));
             /* 断线自动重连沿用用户上次手动选择的连接方式；没有可用的车机
                WLAN 时 apply() 不改 Intent，行为与修复前一致。 */
-            AutoConnectMode.apply(a, it);
-            a.startForegroundService(it);
-            /* 告知 AutoConnectMode：START 是这里发的，让它的守护自节流别马上再补一发。 */
-            AutoConnectMode.noteStart("dashboard");
             /* 用户主动点的重连：撤回否决窗口，这次连上就该弹。
                同时撤掉后台连接守护——它和 A0()（列表点车机）是同一种「用户接管」，
-               不撤的话守护可能在 4 秒后对着刚起来的会话再补发一次 START。
-               两个用户入口必须做同样的事，只做一个就会漏。 */
+               不撤的话守护可能在 25 秒后对着刚起来的会话再补发一次 START。
+               两个用户入口必须做同样的事，只做一个就会漏。
+
+               <b>必须在 startForegroundService 之前</b>：cancelGuard 会记下
+               「用户手点」的时刻，而服务在另一个线程里读它来决定首次拨号等多久
+               （手点 25 秒 / 自动 8 分钟）。放在启动之后就有竞态：服务先跑完，
+               读到 0，用户手点被降级成 8 分钟 —— A0() 早就是这个顺序。 */
             if (byUser) {
                 AutoConnectMode.cancelGuard(a, "dashboard-manual");
                 CarPlusAuto.clearVeto(a, "manual-reconnect");
             }
+            AutoConnectMode.apply(a, it);
+            a.startForegroundService(it);
+            /* 告知 AutoConnectMode：START 是这里发的，让它的守护自节流别马上再补一发。 */
+            AutoConnectMode.noteStart("dashboard");
             /* 本 App 发起的重连绕过了 A0()，补记「连上后自动进 Car+」的意图；
                放在 startForegroundService 之后，启动失败不留僵尸意图。 */
             CarPlusAuto.markPending(a, "dashboard-reconnect");
