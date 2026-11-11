@@ -96,6 +96,9 @@ public final class CarPlusAuto {
     /** 反射缓存：{@code WirelessCarPlayService.s1()}（会话 + 画面就绪）。 */
     private static volatile Method sReadyMethod;
     private static volatile boolean sReadyLookupDone;
+    /** 上次查找失败的时刻；失败后隔 {@link #READY_RETRY_MS} 再查，不永久放弃。 */
+    private static volatile long sReadyRetryAt;
+    private static final long READY_RETRY_MS = 5000L;
 
     /** 反射缓存：{@code c0.g(Context,String)} 把诊断写进 App 导出日志。 */
     private static volatile Method sLogMethod;
@@ -410,7 +413,12 @@ public final class CarPlusAuto {
         try {
             Method m = sReadyMethod;
             if (m == null) {
-                if (sReadyLookupDone) {
+                /* 查找失败不永久缓存：tick 每 800ms 一次，若把「查不到」钉死，
+                   诊断行里的 ready 就永远是 false，之后再也看不出真实状态。
+                   失败后隔 READY_RETRY_MS 再查，与 AutoConnectMode.linkState()
+                   同一套做法。 */
+                long now = SystemClock.elapsedRealtime();
+                if (sReadyLookupDone && now - sReadyRetryAt < READY_RETRY_MS) {
                     return false;
                 }
                 m = Class.forName("com.colorplay.app.WirelessCarPlayService").getMethod("s1");
@@ -420,6 +428,7 @@ public final class CarPlusAuto {
             Object r = m.invoke(null);
             return r instanceof Boolean && ((Boolean) r).booleanValue();
         } catch (Throwable t) {
+            sReadyRetryAt = SystemClock.elapsedRealtime();
             sReadyLookupDone = true;
             return false;
         }

@@ -75,8 +75,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p><b>1.0.4-beta.10 起的连接守护（唯一一套后台重试）</b>：
  * 上面这些入口都只有「一次机会」——发一次 {@code WIRELESS_START} 就结束，
  * 之后再没有人管它到底连上没有。{@link #startGuard} 补上这一环：主线程
- * {@code Handler} + {@code ApplicationContext}，每 4 秒看一眼，没连上就补发，
- * 最长 45 秒、最多 10 次，任一收手条件命中立刻停。</p>
+ * {@code Handler} + {@code ApplicationContext}，按 2/4/8/16/30 秒退避查看，
+ * 没连上就补发；窗口 8 分钟、补发上限 20 次
+ * （1.0.4-beta.10 时是「4 秒间隔 / 45 秒窗口 / 10 次」，真机日志
+ * {@code guard stop reason=window elapsed age=46018ms} 证明那个窗口太短，
+ * 原生 recovery 还在跑第 2、3 轮它就退了）。</p>
  *
  * <p>与 {@code Dashboard} 的分工必须明确，否则两边会互相打断：
  * <ul>
@@ -175,6 +178,9 @@ public final class AutoConnectMode {
        这段时间内如果车机自己连进来，全程零干扰；服务若中途挂掉，守护负责拉起。 */
     private static final long GUARD_FIRST_MS = 2000L;
     private static final long GUARD_WINDOW_MS = 480000L;
+    /* 20 次：2+4+8+16+30×15 ≈ 472 秒，正好卡在 8 分钟窗口内侧，
+       所以<b>实际先到期的一定是窗口</b>，这个上限只是防御性的硬护栏
+       （万一退避表被改动、累加时间变短，也不会无限补发）。 */
     private static final int GUARD_MAX_TRIES = 20;
 
     /* 守护轮询间隔的退避表（毫秒）：2/4/8/16/30，之后固定 30 秒。
@@ -184,6 +190,9 @@ public final class AutoConnectMode {
 
     /** 会话「在建立/收尾」时的轮询间隔：保持较密，好在它一结束就接手。 */
     private static final long GUARD_INTERVAL_MS = 4000L;
+    /* 「用户刚断开 / 车机冷启动」静默期的查看间隔。这段最长 3 分钟，
+       用 4 秒轮询等于白醒 45 次 —— 反正不会补发，10 秒看一次足够。 */
+    private static final long GUARD_RECOVERY_POLL_MS = 10000L;
     /* 两次「真正发出 START」的最小间隔。守护绕过了 8 秒节流，必须自己防双发：
        服务冷启动到 f1 置真有 1~3 秒空档，这期间 L1() 还是 false，
        2 秒就补发会把刚起来的会话打断。 */
@@ -193,7 +202,7 @@ public final class AutoConnectMode {
        再发多少次结果都一样，不如早点收手并写下原因，而不是把 20 次额度跑完。
        注意这是「盲发」计数：只要中间见过一次 L1() 为真就清零重来
        （服务起来又立刻挂掉属于另一类问题，不属于 START 没生效）。
-       配合退避表，6 次≈1 分钟，足够宽松。 */
+       配合退避表，6 次 ≈ 90 秒（2+4+8+16+30+30），足够宽松。 */
     private static final int GUARD_MAX_BLIND_TRIES = 6;
 
     /* ---- 会话状态探测的三种结论 ----
@@ -206,6 +215,9 @@ public final class AutoConnectMode {
     private static final int LINK_UNKNOWN = 0;
     private static final int LINK_DOWN = 1;
     private static final int LINK_UP = 2;
+
+    /** 自检卡片「上次连接耗时」的最小可信样本：短于这个数说明守护几乎没等。 */
+    private static final long MIN_CONNECT_SAMPLE_MS = 4000L;
 
     /** boot 行最小间隔：{@code z0()} 在 onResume 也会调，避免刷屏。 */
     private static final long BOOT_TRACE_GAP_MS = 5000L;
@@ -376,6 +388,18 @@ public final class AutoConnectMode {
                 startGuard(a, addr, "skipped-running");
                 return;
             }
+            if (recoveringFromUserStop(a)) {
+                /* 用户刚主动断开，车机在自己 60~80 秒的冷启动周期里。
+                   这一刻发出去的 START 必然 5.15 秒超时（17:18 日志里 16 次全败），
+                   还会把原生 recovery 更快推到 exhausted。所以这一次机会也不要用：
+                   挂上守护，等恢复窗口过去再补发。
+                   注意「用户刚断开 20 秒后打开 App」正是这条路径 —— 旧实现那次
+                   立刻开火，用户看到的就是「打开 App 还在等 55 秒」。 */
+                log(a, "autoConnect deferred: receiver recovering from user stop"
+                        + " waited=" + recoveringWaitedMs(a) + "ms");
+                startGuard(a, addr, "recovering");
+                return;
+            }
             if (!wifiMode) {
                 start(a, addr, 0L, "bt-wait", true, NO_TOKEN);
                 return;
@@ -531,7 +555,14 @@ public final class AutoConnectMode {
         } catch (Throwable ignored) {
             /* 读不到就按 false 处理，不影响连接本身 */
         }
-        boolean linked = linkState() == LINK_UP;
+        int link = linkState();
+        boolean linked = link == LINK_UP;
+        /* 探测不到会话状态（反射失败）时分两种情况：
+           还没发过 START —— 照发，否则自动连接彻底不工作；
+           已经发过 START —— 当作「可能正在连」，不补发。
+           和 guardTick() 里「UNKNOWN 只等待、不补发」必须一致，
+           否则反射一旦坏掉，onResume 每 8 秒就会打断一次正在建立的会话。 */
+        boolean unknownAfterStart = link == LINK_UNKNOWN && sStarted;
         long now = SystemClock.elapsedRealtime();
         synchronized (LOCK) {
             if (token != NO_TOKEN && sWaitToken.get() != token) {
@@ -540,6 +571,8 @@ public final class AutoConnectMode {
                 /* 等待期间用户可能已经手动连上；再判一次，避免双启把正在建立的
                    会话打断（service 对重复 START 没有幂等保护）。 */
                 outcome = "skipped-running";
+            } else if (unknownAfterStart) {
+                outcome = "skipped-unknown";
             } else if (enforceGap && sStarted
                     && now - sLastStartAt < MIN_START_GAP_MS) {
                 /* onResume 会反复调 autoConnect()，而 service 从「已发出 START」
@@ -584,8 +617,11 @@ public final class AutoConnectMode {
                 outcome = "failed:" + e.getClass().getSimpleName();
             }
         }
-        /* 日志放在锁外：c0.g 会落盘，别让它占着 LOCK 挡手动启动。 */
+        /* 日志放在锁外：c0.g 会落盘，别让它占着 LOCK 挡手动启动。
+           带 link 三态：{@code skipped-running} 与 {@code skipped-unknown} 在日志里
+           长得像，只有这一列能区分「真在跑」和「反射查不到」。 */
         log(c, "autoConnect " + outcome
+                + " link=" + linkName(link)
                 + " mode=" + (handle != 0L ? "wlan" : "bt-wait")
                 + " handle=" + handle
                 + " reason=" + reason
@@ -593,7 +629,11 @@ public final class AutoConnectMode {
         /* 真的发出去了，就把守护挂上：它负责在「几秒后发现根本没人连」时补发，
            不再指望界面的下一次 onResume。
            被节流 / 被「会话在收尾」挡掉同样要挂——那两种情况下什么都没发出去，
-           不挂守护就等于永久放弃。 */
+           不挂守护就等于永久放弃。
+           {@code skipped-unknown} 是唯一不挂的：会话状态都探测不到，守护每轮
+           也只会得到同一个 UNKNOWN（它自己不补发），挂上去只是白跑 8 分钟；
+           交给下一次 onResume 重试更简单，日志里有一行 {@code skipped-unknown}
+           能直接看出是反射坏了。 */
         if ("started".equals(outcome)
                 || "skipped-throttled".equals(outcome)
                 || "skipped-running".equals(outcome)) {
@@ -620,8 +660,12 @@ public final class AutoConnectMode {
     /* ===================== 连接守护 ===================== */
 
     /**
-     * 挂守护（{@code smali} 调用点用，reason 固定 {@code receiver}）。
-     * 完整语义见 {@link #startGuard}。
+     * 挂守护的简写，reason 固定 {@code receiver}。
+     *
+     * <p>当前没有调用点：{@code AutoConnectReceiver} 用三参版本传自己的 reason，
+     * 这样日志里 {@code noteStart} 与 {@code guard start} 是同一个来源，
+     * 不会出现「上报 receiver、守护也记 receiver」的巧合。保留两参重载只为
+     * 将来新增入口时不必凭空编一个 reason。</p>
      */
     public static void guard(Context c, String addr) {
         startGuard(c, addr, "receiver");
@@ -685,17 +729,23 @@ public final class AutoConnectMode {
     private static final long FIRST_HIT_PASSIVE_MS = 480000L;
 
     /**
-     * 挂上一个短窗口的后台守护：不依赖界面刷新，每 {@link #GUARD_INTERVAL_MS} 看一眼。
+     * 挂上一个长窗口的后台守护：不依赖界面刷新，按
+     * {@link #GUARD_BACKOFF_MS}（2/4/8/16/30 秒）退避查看。
      *
      * <p>为什么需要它：{@link #autoConnect} 只在 {@code z0()}（onCreate/onResume）里跑一次，
      * 那一刻若会话还在收尾（{@code L1()} 仍真）或吃到 8 秒节流，就直接 return 了，
      * 之后再没有第二次机会——用户停在首页不动时只能干等。而 CarDroid 那一侧的做法是
      * 把能力在后台持续保留、由后台盯着连接，不靠界面。</p>
      *
-     * <p>停下来的条件（任一命中即收手，绝不无限重试）：连好了、用户断开（否决窗口）、
-     * 用户手动接管、自动连接被关掉、8 分钟窗口到期、20 次上限、
+     * <p>停下来的条件（任一命中即收手，绝不无限重试）：连好了、用户手动接管、
+     * 自动连接被关掉、8 分钟窗口到期、20 次上限、
      * 连续补发却始终没有活会话（{@link #GUARD_MAX_BLIND_TRIES}）、
-     * 探测不到会话状态（{@link #LINK_UNKNOWN}）。</p>
+     * 探测不到会话状态（{@link #LINK_UNKNOWN} 只等待，窗口到期自然收手）。</p>
+     *
+     * <p>「等待」与「停下」要分开看：<b>只等不补发</b>的情形有四种 —— 会话在跑
+     * （{@code LINK_UP}）、探测不到会话状态（{@code LINK_UNKNOWN}）、
+     * 用户刚断开（否决窗口 20 秒）、用户刚主动断开进入车机冷启动（{@link #recoveringFromUserStop}）。
+     * 这四种都不算收手，窗口照样走，条件消失后立刻恢复补发。</p>
      *
      * <p>已经在守时不重置窗口：否则每次 onResume 都会把窗口续上，等于无限重试。</p>
      */
@@ -749,8 +799,12 @@ public final class AutoConnectMode {
         if (was && c != null) {
             log(c, "guard stop reason=" + reason + " tries=" + tries + " age=" + age + "ms");
             /* 「从挂上守护到真正出画面」的耗时：这是用户唯一能直接感知的那个数，
-               写进 prefs 让面板自检卡片能显示。只有守护在跑的那一次才有值。 */
-            if ("connected".equals(reason) && age > 0L) {
+               写进 prefs 让面板自检卡片能显示。
+               只有守护在跑的那一次才有值，且必须「真的等过一段」才算数：
+               {@code autoConnect} 发现会话已在跑也会挂守护（reason=skipped-running），
+               那种情况下 sessionReady() 往往两秒内就为真，写进去的 2 秒会把
+               自检卡片的「上次连接耗时」变成一个假的漂亮数字。 */
+            if ("connected".equals(reason) && age >= MIN_CONNECT_SAMPLE_MS) {
                 try {
                     prefs(c).edit().putLong("last_connect_ms", age).apply();
                 } catch (Throwable ignored) {
@@ -762,8 +816,8 @@ public final class AutoConnectMode {
            dashboard-manual）都做三件事：
            1) 清掉「车机恢复中」的计时 —— 用户不想等了、自己在操作，
               面板就不该继续显示「已等 N 秒」；
-           2) 本次的首次主动连接用 4 秒（sFastFirstHit）—— 手点就该立刻试，
-              不能跟着自动连接去等 8 分钟；
+           2) 记下「用户手点」的时刻（{@link #sManualAt}）—— 这一次的首次主动
+              连接走 4 秒，不能跟着自动连接去等 8 分钟；
            3) 后续的自动重连也不该被那个 3 分钟窗口挡住。
            放在这里而不是各调用点，是为了让新加的入口天然继承这几条。 */
         if (c != null && reason != null && reason.contains("manual")) {
@@ -819,9 +873,13 @@ public final class AutoConnectMode {
             cancelGuard(c, "cap " + GUARD_MAX_TRIES);
             return;
         }
-        /* 用户刚点过断开：立刻收手。这是硬约束——自动补写不能让用户的操作白做。 */
+        /* 用户刚点过断开：这段时间不能补写，否则用户的操作白做。
+           但这里<b>只能等，不能收手</b>：autoConnect 发现「车机在冷启动」时
+           挂的守护（reason=recovering）会落在这 20 秒里，一旦 cancel，之后就
+           再没人重挂，要等用户下次切回 App 才重新开始。
+           20 秒过后自然进入下面的 recovering 判断，继续等到车机冷启动结束。 */
         if (CarPlusAuto.isVetoed()) {
-            cancelGuard(c, "user-disconnected");
+            GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
             return;
         }
         /* 守护只服务于「自动连接」：用户关掉总开关就收手。
@@ -834,12 +892,24 @@ public final class AutoConnectMode {
             cancelGuard(c, "connected");
             return;
         }
+        /* 用户刚主动断开：车机在冷启动，补发只会全部超时并干扰它。
+           只等待、不补发（与 Dashboard.autoReconnectTick 的让位一致）。
+           窗口本身有 3 分钟，比守护的 8 分钟短，之后照样会接手补发。
+           用 10 秒而不是 4 秒轮询：这段里反正什么都不做。 */
+        if (recoveringFromUserStop(c)) {
+            GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_RECOVERY_POLL_MS);
+            return;
+        }
         int link = linkState();
         if (link == LINK_UNKNOWN) {
             /* 探测不到会话状态就不补发：补发可能打断正在建立的会话，
                而「什么都不做」最坏只是这次自动连接没成功。窗口到期后会自然收手。
-               这一轮按退避等，别每 4 秒都去撞一次反射失败。 */
-            GUARD_HANDLER.postDelayed(GUARD_TASK, nextDelay(tries));
+               这一轮按 LINK_RETRY_MS 等，别每 4 秒都去撞一次反射失败。
+
+               注意这里<b>不能</b>用 nextDelay(tries)：UNKNOWN 分支从
+               不递增 tries，nextDelay(0) 恒为 2 秒，比正常轮询（4 秒）
+               还快 —— 那正好和「别去撞反射」相反。 */
+            GUARD_HANDLER.postDelayed(GUARD_TASK, LINK_RETRY_MS);
             return;
         }
         if (link == LINK_UP) {
@@ -1052,6 +1122,43 @@ public final class AutoConnectMode {
             sL1LookupDone = true;
             return LINK_UNKNOWN;
         }
+    }
+
+    /** {@link #linkState()} 的三态转成日志里的一列。 */
+    private static String linkName(int link) {
+        return link == LINK_UP ? "up" : (link == LINK_DOWN ? "down" : "unknown");
+    }
+
+    /* ---- 「用户刚主动断开」的静默期 ----
+       手动断开会让服务停掉、RFCOMM 监听被拆，车机随即进入它自己的冷启动周期，
+       17:18 日志三次实测 78 / 79 / 78 秒。这段时间里手机发起的任何主动连接都是
+       5.15 秒超时（4 轮 16 次全败），还会把原生 recovery 推到 exhausted ——
+       既没用又添乱。Dashboard 早就按这个窗口让位（RECOVERY_WINDOW_MS），
+       守护之前没看它，于是「后台补发」和「别去打扰」各说各话。
+       两点必须同值：这里和 Dashboard.RECOVERY_WINDOW_MS。 */
+    private static final long RECOVERY_QUIET_MS = 180000L;
+    /** 与 {@code Dashboard} 同一个 prefs 键；写入方是 Dashboard，本类只读。 */
+    private static final String KEY_STOP_AT = "last_stop_at";
+
+    /** 距离用户主动断开已过去多少毫秒；没有记录返回 -1。 */
+    private static long recoveringWaitedMs(Context c) {
+        try {
+            long at = prefs(c).getLong(KEY_STOP_AT, 0L);
+            if (at == 0L) {
+                return -1L;
+            }
+            long waited = System.currentTimeMillis() - at;
+            /* 负数 = 系统时间被改过，与 Dashboard 同判：不当作恢复中。 */
+            return waited < 0L ? -1L : waited;
+        } catch (Throwable t) {
+            return -1L;
+        }
+    }
+
+    /** 是否处在「用户刚断开、车机冷启动」的静默期。 */
+    private static boolean recoveringFromUserStop(Context c) {
+        long waited = recoveringWaitedMs(c);
+        return waited >= 0L && waited < RECOVERY_QUIET_MS;
     }
 
     private static SharedPreferences prefs(Context c) {

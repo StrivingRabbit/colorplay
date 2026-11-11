@@ -99,6 +99,16 @@ public final class Dashboard {
     /* 刷新节流：即使外部高频调用也不会重复做布局工作 */
     private long lastRefreshAt;
 
+    /* 自检卡片的低频刷新节流：用户切到系统设置里把开关打开再切回来，
+       卡片应当自己变成 ✓，而不是必须点一下。
+       缺项时 3 秒刷一次（用户正在设置与 App 之间来回切，要尽快反馈）；
+       全 ✓ 时 60 秒一次就够（只是防权限被系统回收 / 包被换掉）。
+       三个检查都要跨进程查询，不能每 600ms 做。 */
+    private long lastSelfCheckAt;
+    private boolean lastSelfCheckAllOk;
+    private static final long SELF_CHECK_GAP_MS = 3000L;
+    private static final long SELF_CHECK_SLOW_MS = 60000L;
+
     /* 阶段渲染缓存，避免重复创建 drawable */
     private boolean lastRunning = false;
     private int lastStage = -2;
@@ -476,11 +486,18 @@ public final class Dashboard {
         if (ms > 0L) {
             sb.append('\n').append("上次连接耗时 ").append(ms / 1000L).append(" 秒");
         }
-        if (!nls || !usage || !overlay) {
+        boolean allOk = nls && usage && overlay;
+        /* 供 refresh() 决定下一次多久再查：缺项时查得勤，全 ✓ 时查得稀。 */
+        lastSelfCheckAllOk = allOk;
+        if (!allOk) {
             sb.append('\n').append("缺的项请到系统设置里打开：缺失不会报错，只会静默失效");
         }
         setTextIfChanged(tvSelfCheck, sb.toString());
-        tvSelfCheck.setTextColor((nls && usage && overlay) ? cMuted() : COLOR_WARN);
+        int want = allOk ? cMuted() : COLOR_WARN;
+        /* 颜色相同时不重设：setTextColor 会 invalidate 一次，这段现在会周期性跑。 */
+        if (tvSelfCheck.getCurrentTextColor() != want) {
+            tvSelfCheck.setTextColor(want);
+        }
     }
 
     private String appVersion() {
@@ -602,27 +619,34 @@ public final class Dashboard {
             }
         }
 
-        /* 断开时刻记账：<b>只记「用户主动断开」这一种</b>。
-           那种情况下服务会停、RFCOMM 监听被拆掉，车机进入它自己的冷启动周期
-           （实测 60~80 秒）；而意外断开（信号 / 超时）车机那侧还活着，应该
-           立刻重连，绝不能也等 3 分钟。写进 prefs，App 重启后仍能接着算。 */
-        SharedPreferences uiStop = uiPrefs();
-        if (uiStop != null) {
-            if (running) {
-                if (uiStop.getLong(KEY_STOP_AT, 0L) != 0L) {
-                    uiStop.edit().remove(KEY_STOP_AT).apply();
-                }
-            } else if (uiStop.getLong(KEY_STOP_AT, 0L) == 0L && isUserStop(reason)) {
-                uiStop.edit().putLong(KEY_STOP_AT, System.currentTimeMillis()).apply();
-            }
-        }
-
         /* 本次进程里还没见过会话在跑时，state/reason 只可能是上次残留：
            既不该在界面上报「连接已断开」，也不该据此自动重连。 */
         if (running) {
             seenRunning = true;
         }
         boolean stale = !running && !seenRunning;
+
+        /* 断开时刻记账：<b>只记「用户主动断开」这一种</b>。
+           那种情况下服务会停、RFCOMM 监听被拆掉，车机进入它自己的冷启动周期
+           （实测 60~80 秒）；而意外断开（信号 / 超时）车机那侧还活着，应该
+           立刻重连，绝不能也等 3 分钟。写进 prefs，App 重启后仍能接着算。
+
+           必须在 stale 判完之后、并且排除 stale：冷启动时 status 里还留着上次
+           退出前的 reason="Stopped by user"，那不是「刚刚断开」。照记一笔的后果
+           是：打开 App 的第一帧就把 last_stop_at 写成 now，面板立刻显示
+           「等待车机连接 / 已等 0 秒」，并在 RECOVERY_WINDOW_MS 内一直算
+           「恢复中」——用户看到的就是「刚打开 App 就卡在等待」，而真正在跑的
+           自动连接反而没有提示。 */
+        SharedPreferences uiStop = uiPrefs();
+        if (uiStop != null) {
+            if (running) {
+                if (uiStop.getLong(KEY_STOP_AT, 0L) != 0L) {
+                    uiStop.edit().remove(KEY_STOP_AT).apply();
+                }
+            } else if (!stale && uiStop.getLong(KEY_STOP_AT, 0L) == 0L && isUserStop(reason)) {
+                uiStop.edit().putLong(KEY_STOP_AT, System.currentTimeMillis()).apply();
+            }
+        }
 
         boolean broken = !stale && !running && isBroken(reason);
 
@@ -656,9 +680,20 @@ public final class Dashboard {
 
         autoReconnectTick(running, broken);
         updateRecoveryHint(running);
+        /* 自检卡片低频刷新：用户刚去系统设置里开完开关，回到 App 三秒内
+           就能看到 ✓，不必点一下卡片。放在最后，别让几次跨进程查询挡在
+           主状态刷新之前。 */
+        if (tickNow - lastSelfCheckAt >= (lastSelfCheckAllOk
+                ? SELF_CHECK_SLOW_MS : SELF_CHECK_GAP_MS)) {
+            lastSelfCheckAt = tickNow;
+            renderSelfCheck();
+        }
     }
 
-    /** 「车机恢复中」的窗口：实测手动断开后固定 60~80 秒才连回来。 */
+    /** 「车机恢复中」的窗口：实测手动断开后固定 60~80 秒才连回来。
+     *  <b>与 {@code AutoConnectMode.RECOVERY_QUIET_MS} 必须同值</b>：
+     *  一个管界面提示与界面驱动重连，一个管后台守护补发，任一侧单独改动都会
+     *  出现「面板说在等、后台却在猛发 START」的分裂。 */
     private static final long RECOVERY_WINDOW_MS = 180000L;
 
     /** 距离上次会话结束已等待的毫秒数；不在恢复窗口内返回 -1。 */
@@ -694,11 +729,18 @@ public final class Dashboard {
      */
     private void updateRecoveryHint(boolean running) {
         TextView tv = tvRetryHint;
-        if (tv == null || running) {
+        if (tv == null) {
             return;
         }
-        long waited = recoveryWaitedMs();
+        long waited = running ? -1L : recoveryWaitedMs();
         if (waited < 0L) {
+            /* 连上了、或已过恢复窗口：把上一轮写的「已等 N 秒」清掉。
+               不清的话，下次意外断开时卡片标题是「连接已断开」，下面却挂着
+               「车机恢复中，已等 78 秒」——两句自相矛盾，用户会以为还在等。
+               只清自己写的那句，别动 autoReconnectTick 写的「自动重连中…」。 */
+            if (startsWithRecoveryHint(tv.getText())) {
+                setTextIfChanged(tv, "");
+            }
             return;
         }
         long sec = waited / 1000L;
@@ -711,6 +753,11 @@ public final class Dashboard {
             hint = "车机恢复中，已等 " + sec + " 秒，偏久，可点重新连接";
         }
         setTextIfChanged(tv, hint);
+    }
+
+    /** 当前 hint 是不是 {@link #updateRecoveryHint} 写的那一句（收尾时只清自己的文本）。 */
+    private static boolean startsWithRecoveryHint(CharSequence cs) {
+        return cs != null && cs.length() >= 5 && cs.toString().startsWith("车机恢复中");
     }
 
     /** 仅在状态变化时调用一次，负责全部文本与可见性写入 */
@@ -915,7 +962,10 @@ public final class Dashboard {
             case CONNECT_NO_ADDR:
                 return "未选择车机，请先在连接页选择";
             case CONNECT_ALREADY_RUNNING:
-                return "连接已在进行中，请稍候…";
+                /* 服务在跑、但还没就绪（在等车机）。这时再发 START 会打断正在
+                   建立的会话，所以按钮实际上是「无事可做」——文案必须说清楚，
+                   否则用户会觉得点了没反应。 */
+                return "连接正在建立，车机通常 60~80 秒主动连回";
             case CONNECT_NO_ACTIVITY:
                 return "界面已关闭，请在 App 内重试";
             default:
@@ -963,9 +1013,16 @@ public final class Dashboard {
                 }
             }
             if (alive != null) {
-                Object r = alive.invoke(null);
-                if (r instanceof Boolean && ((Boolean) r).booleanValue()) {
-                    return CONNECT_ALREADY_RUNNING;
+                /* 探测失败不能阻断启动：L1() 只用来避免重复拉起，是优化而不是前置条件。
+                   以前这一步的异常会一路冒到外层 catch，用户点「重新连接」却看到
+                   「发起连接失败，请稍后重试」——实际上一次 START 都没发出去。 */
+                try {
+                    Object r = alive.invoke(null);
+                    if (r instanceof Boolean && ((Boolean) r).booleanValue()) {
+                        return CONNECT_ALREADY_RUNNING;
+                    }
+                } catch (Throwable ignored) {
+                    /* 当作「没在跑」，继续往下发 START */
                 }
             }
             android.content.Intent it = new android.content.Intent();
