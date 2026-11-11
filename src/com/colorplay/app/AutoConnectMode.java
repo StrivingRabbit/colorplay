@@ -131,7 +131,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.12";
+    public static final String BUILD_REV = "1.0.4-beta.13";
 
     private static final String TAG = "AutoConnectMode";
 

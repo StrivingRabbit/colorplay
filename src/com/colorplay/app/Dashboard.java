@@ -80,7 +80,7 @@ public final class Dashboard {
 
     /* 自检卡片（1.0.4-beta.11 起）：一屏看清「装的是哪个包」和「三个必要开关」。
        背景：用户连续三次发来的日志里两次装的是旧包；三个开关（通知使用权 /
-       使用情况访问 / 后台弹出界面）每次重装都可能被系统重置，缺任何一个都
+       使用情况访问 / 后台运行）每次重装都可能被系统重置，缺任何一个都
        只是静默降级，日志里看不出来。这里把它们摆到界面上。 */
     private TextView tvSelfCheck;
 
@@ -471,13 +471,13 @@ public final class Dashboard {
         }
         boolean nls = notificationAccess();
         boolean usage = usageAccess();
-        boolean overlay = canDrawOverlays();
+        boolean background = backgroundRunAllowed();
         StringBuilder sb = new StringBuilder(120);
         sb.append("自检 · ").append(appVersion());
         sb.append('\n');
         sb.append(mark(nls)).append(" 通知使用权   ")
                 .append(mark(usage)).append(" 使用情况访问   ")
-                .append(mark(overlay)).append(" 后台弹出界面");
+                .append(mark(background)).append(" 后台运行");
         long ms = 0L;
         SharedPreferences ui = uiPrefs();
         if (ui != null) {
@@ -486,7 +486,7 @@ public final class Dashboard {
         if (ms > 0L) {
             sb.append('\n').append("上次连接耗时 ").append(ms / 1000L).append(" 秒");
         }
-        boolean allOk = nls && usage && overlay;
+        boolean allOk = nls && usage && background;
         /* 供 refresh() 决定下一次多久再查：缺项时查得勤，全 ✓ 时查得稀。 */
         lastSelfCheckAllOk = allOk;
         if (!allOk) {
@@ -514,12 +514,28 @@ public final class Dashboard {
         return ok ? "✓" : "✗";
     }
 
-    /** 通知使用权：本包的通知监听器是否被勾选。 */
+    /** 通知使用权：精确检查 manifest 中声明的 MediaKeyListener 组件。 */
     private boolean notificationAccess() {
         try {
+            android.content.ComponentName listener = new android.content.ComponentName(
+                    ctx, MediaKeyRouter.MediaKeyListener.class);
+            if (android.os.Build.VERSION.SDK_INT >= 27) {
+                android.app.NotificationManager nm = (android.app.NotificationManager)
+                        ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                return nm != null && nm.isNotificationListenerAccessGranted(listener);
+            }
             String flat = android.provider.Settings.Secure.getString(
                     ctx.getContentResolver(), "enabled_notification_listeners");
-            return flat != null && flat.contains(ctx.getPackageName());
+            if (flat == null) {
+                return false;
+            }
+            String[] enabled = flat.split(":");
+            for (String item : enabled) {
+                if (listener.flattenToString().equals(item)) {
+                    return true;
+                }
+            }
+            return false;
         } catch (Throwable t) {
             return false;
         }
@@ -541,13 +557,9 @@ public final class Dashboard {
         }
     }
 
-    /** 后台弹出界面（ColorOS 需要单独授权，App 自己开不了）。 */
-    private boolean canDrawOverlays() {
-        try {
-            return android.provider.Settings.canDrawOverlays(ctx);
-        } catch (Throwable t) {
-            return false;
-        }
+    /** 后台运行：检查是否已加入电池优化白名单。 */
+    private boolean backgroundRunAllowed() {
+        return BatteryExemption.isIgnoring(ctx);
     }
 
     private TextView makeMetricLine(String name, String value) {
