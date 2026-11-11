@@ -128,7 +128,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.10";
+    public static final String BUILD_REV = "1.0.4-beta.11";
 
     private static final String TAG = "AutoConnectMode";
 
@@ -162,27 +162,39 @@ public final class AutoConnectMode {
     private static final int WAIT_STEPS = 2;
     private static final long WAIT_STEP_MS = 750L;
 
-    /* ---- 连接守护（1.0.4-beta.10，参考 CarDroid 的连接编排）----
-       CarDroid 的车机端把能力「在后台待机和每轮连接结束后持续保留」，
-       服务常驻等对端 accept，所以它的连接是「一碰就上」。
-       ColorPlay 原来只有 onResume 那一次机会：那一刻若会话还在收尾、
-       或吃到 8 秒节流，就静默放弃，然后只能等界面下一次 onResume ——
-       用户停在首页不动时根本等不到，表现就是「几十秒到 2 分钟」。
-       这里补一个短窗口的后台守护：不依赖界面刷新，每 4 秒看一眼，
-       没连上就补发一次 START，直到连上 / 用户接管 / 窗口到期。 */
+    /* ---- 连接守护（1.0.4-beta.10，1.0.4-beta.11 改为退避式长窗口）----
+       CarDroid（同为手机端）的做法是：三份 SDP 注册后永久保留，只等车机来连，
+       accept 不合格就丢掉继续等；监听坏了按 min(30s, 2s<<n) 退避重建，
+       **没有次数上限**，等待上限 24 小时。它是「一直等，坏了就重建，永不放弃」。
+       ColorPlay 原来是「45 秒窗口 + 10 次上限」，实测日志里
+       {@code guard stop reason=window elapsed tries=0 age=46018ms}：
+       46 秒就退了，而原生 recovery 还在跑第 2、3 轮（整轮约 6 分钟），
+       等于该接的地方一次都没接住。
+       现在改成：窗口 8 分钟、间隔 2/4/8/16/30 秒退避、上限 20 次。
+       8 分钟这个值与 {@code q0} 里主动连接的 8 分钟首击对齐 ——
+       这段时间内如果车机自己连进来，全程零干扰；服务若中途挂掉，守护负责拉起。 */
     private static final long GUARD_FIRST_MS = 2000L;
+    private static final long GUARD_WINDOW_MS = 480000L;
+    private static final int GUARD_MAX_TRIES = 20;
+
+    /* 守护轮询间隔的退避表（毫秒）：2/4/8/16/30，之后固定 30 秒。
+       取 CarDroid 的 min(30000, 2000<<n) 同一形态：前几轮密、后面稀，
+       既能在服务刚挂时快速拉起，又不会在长时间等待里每 4 秒醒一次。 */
+    private static final long[] GUARD_BACKOFF_MS = {2000L, 4000L, 8000L, 16000L, 30000L};
+
+    /** 会话「在建立/收尾」时的轮询间隔：保持较密，好在它一结束就接手。 */
     private static final long GUARD_INTERVAL_MS = 4000L;
-    private static final long GUARD_WINDOW_MS = 45000L;
-    private static final int GUARD_MAX_TRIES = 10;
     /* 两次「真正发出 START」的最小间隔。守护绕过了 8 秒节流，必须自己防双发：
        服务冷启动到 f1 置真有 1~3 秒空档，这期间 L1() 还是 false，
        2 秒就补发会把刚起来的会话打断。 */
     private static final long GUARD_MIN_REISSUE_MS = 2500L;
     /* 连续补发这么多次、却一次都没见过会话真的活起来（L1() 为真），就认为
        START 根本没生效（后台启动被系统拦掉 / 地址失效 / 组件异常）。
-       再发多少次结果都一样，不如早点收手并写下原因，而不是把 10 次额度跑完。
-       正常一次 START 到 L1() 为真只要 1 秒左右，4 次（≈16 秒）足够宽松。 */
-    private static final int GUARD_MAX_BLIND_TRIES = 4;
+       再发多少次结果都一样，不如早点收手并写下原因，而不是把 20 次额度跑完。
+       注意这是「盲发」计数：只要中间见过一次 L1() 为真就清零重来
+       （服务起来又立刻挂掉属于另一类问题，不属于 START 没生效）。
+       配合退避表，6 次≈1 分钟，足够宽松。 */
+    private static final int GUARD_MAX_BLIND_TRIES = 6;
 
     /* ---- 会话状态探测的三种结论 ----
        L1()/s1() 都在主 dex，只能反射调用。查找失败时绝不能永久缓存失败态：
@@ -201,8 +213,7 @@ public final class AutoConnectMode {
     /** 两次自动启动的最小间隔：onResume 会反复触发，别把正在建立的会话打了又打。 */
     private static final long MIN_START_GAP_MS = 8000L;
 
-    /** 非等待线程发起的启动用这个 token（不参与代次校验）。 */
-    private static final int NO_TOKEN = -1;
+    /** 非等待线程发起的启动用这个 token（不参与代次校验）。 */    private static final int NO_TOKEN = -1;
 
     /** 反射缓存：{@code c0.g(Context,String)} 把诊断写进 App 导出日志。 */
     private static volatile Method sLogMethod;
@@ -645,6 +656,34 @@ public final class AutoConnectMode {
         return sStarted && SystemClock.elapsedRealtime() - sLastStartAt < ms;
     }
 
+    /* ---- q0 的「首次主动连接」延迟由这里决定 ----
+       q0 里那个 postDelayed 是所有主动连接的起点：4 轮 × (1 ACTIVE + 2 RETRY +
+       1 DISCOVERY) = 16 次全部超时，把原生 recovery 一路推到 exhausted。
+       但它是原生的、不分发起方的，直接改成 8 分钟会把「用户手点车机」也一起拖慢
+       ——实测手点后 32 秒就能连上，绝不能等 8 分钟。
+       所以由这一层按发起方给出延迟：用户手点 → 4 秒（保持原行为）；
+       自动连接 / 开机 / 后台守护 → 8 分钟，让车机自己连进来（实测 27~80 秒）。
+
+       实现上用「最近一次用户手点的时刻」而不是布尔标志：服务在另一个执行时序里
+       读这个值，布尔标志容易被随后的 start() 覆盖成 false，把用户的手点降级成
+       8 分钟。时间戳方案下，「手点后 60 秒内」天然生效，不依赖任何重置。 */
+    private static volatile long sManualAt;
+
+    /** 手点车机后多久之内仍按「用户主动」处理首次连接。 */
+    private static final long MANUAL_FAST_WINDOW_MS = 60000L;
+
+    /** 给 q0.smali 调用：本次会话的首次主动连接该等多久。 */
+    public static long firstHitDelayMs() {
+        long at = sManualAt;
+        if (at != 0L && SystemClock.elapsedRealtime() - at < MANUAL_FAST_WINDOW_MS) {
+            return FIRST_HIT_FAST_MS;
+        }
+        return FIRST_HIT_PASSIVE_MS;
+    }
+
+    private static final long FIRST_HIT_FAST_MS = 4000L;
+    private static final long FIRST_HIT_PASSIVE_MS = 480000L;
+
     /**
      * 挂上一个短窗口的后台守护：不依赖界面刷新，每 {@link #GUARD_INTERVAL_MS} 看一眼。
      *
@@ -654,11 +693,11 @@ public final class AutoConnectMode {
      * 把能力在后台持续保留、由后台盯着连接，不靠界面。</p>
      *
      * <p>停下来的条件（任一命中即收手，绝不无限重试）：连好了、用户断开（否决窗口）、
-     * 用户手动接管、自动连接被关掉、45 秒窗口到期、10 次上限、
+     * 用户手动接管、自动连接被关掉、8 分钟窗口到期、20 次上限、
      * 连续补发却始终没有活会话（{@link #GUARD_MAX_BLIND_TRIES}）、
      * 探测不到会话状态（{@link #LINK_UNKNOWN}）。</p>
      *
-     * <p>已经在守时不重置窗口：否则每次 onResume 都会把 45 秒续上，等于无限重试。</p>
+     * <p>已经在守时不重置窗口：否则每次 onResume 都会把窗口续上，等于无限重试。</p>
      */
     private static void startGuard(Context c, String addr, String reason) {
         if (c == null || addr == null || addr.length() == 0) {
@@ -684,7 +723,7 @@ public final class AutoConnectMode {
             return;
         }
         log(c, "guard start reason=" + reason
-                + " window=" + GUARD_WINDOW_MS + "ms interval=" + GUARD_INTERVAL_MS + "ms");
+                + " window=" + GUARD_WINDOW_MS + "ms backoff=2/4/8/16/30s");
         GUARD_HANDLER.removeCallbacks(GUARD_TASK);
         GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_FIRST_MS);
     }
@@ -709,7 +748,44 @@ public final class AutoConnectMode {
         GUARD_HANDLER.removeCallbacks(GUARD_TASK);
         if (was && c != null) {
             log(c, "guard stop reason=" + reason + " tries=" + tries + " age=" + age + "ms");
+            /* 「从挂上守护到真正出画面」的耗时：这是用户唯一能直接感知的那个数，
+               写进 prefs 让面板自检卡片能显示。只有守护在跑的那一次才有值。 */
+            if ("connected".equals(reason) && age > 0L) {
+                try {
+                    prefs(c).edit().putLong("last_connect_ms", age).apply();
+                } catch (Throwable ignored) {
+                    /* 落盘失败不影响主流程 */
+                }
+            }
         }
+        /* 任何「用户主动接管」（列表点车机 = manual-device、面板点重连 =
+           dashboard-manual）都做三件事：
+           1) 清掉「车机恢复中」的计时 —— 用户不想等了、自己在操作，
+              面板就不该继续显示「已等 N 秒」；
+           2) 本次的首次主动连接用 4 秒（sFastFirstHit）—— 手点就该立刻试，
+              不能跟着自动连接去等 8 分钟；
+           3) 后续的自动重连也不该被那个 3 分钟窗口挡住。
+           放在这里而不是各调用点，是为了让新加的入口天然继承这几条。 */
+        if (c != null && reason != null && reason.contains("manual")) {
+            sManualAt = SystemClock.elapsedRealtime();
+            try {
+                SharedPreferences ui = prefs(c);
+                if (ui.getLong("last_stop_at", 0L) != 0L) {
+                    ui.edit().remove("last_stop_at").apply();
+                }
+            } catch (Throwable ignored) {
+                /* 同上 */
+            }
+        }
+    }
+
+    /** 守护下一轮该等多长时间：按已补发次数走 {@link #GUARD_BACKOFF_MS} 退避。 */
+    private static long nextDelay(int tries) {
+        int i = tries < 0 ? 0 : tries;
+        if (i >= GUARD_BACKOFF_MS.length) {
+            i = GUARD_BACKOFF_MS.length - 1;
+        }
+        return GUARD_BACKOFF_MS[i];
     }
 
     /** 守护的一轮。全部重活（反射、落盘、binder）都在锁外。 */
@@ -761,8 +837,9 @@ public final class AutoConnectMode {
         int link = linkState();
         if (link == LINK_UNKNOWN) {
             /* 探测不到会话状态就不补发：补发可能打断正在建立的会话，
-               而「什么都不做」最坏只是这次自动连接没成功。窗口到期后会自然收手。 */
-            GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
+               而「什么都不做」最坏只是这次自动连接没成功。窗口到期后会自然收手。
+               这一轮按退避等，别每 4 秒都去撞一次反射失败。 */
+            GUARD_HANDLER.postDelayed(GUARD_TASK, nextDelay(tries));
             return;
         }
         if (link == LINK_UP) {
@@ -796,11 +873,13 @@ public final class AutoConnectMode {
         }
         boolean wifiMode = prefs(c).getBoolean(KEY_MODE, false);
         long handle = wifiMode ? currentWifiHandle(c) : 0L;
+        long wait = nextDelay(tries + 1);
         log(c, "guard retry n=" + (tries + 1) + " age=" + age + "ms"
+                + " next=" + wait + "ms"
                 + " mode=" + (handle != 0L ? "wlan" : "bt-wait"));
-        /* enforceGap=false：守护本身就是节流（4 秒一轮），再吃 8 秒窗口会被自己挡掉。 */
+        /* enforceGap=false：守护本身就是节流（退避 2~30 秒），再吃 8 秒窗口会被自己挡掉。 */
         start(c, addr, handle, "guard-" + (tries + 1), false, NO_TOKEN);
-        GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
+        GUARD_HANDLER.postDelayed(GUARD_TASK, wait);
     }
 
     /**

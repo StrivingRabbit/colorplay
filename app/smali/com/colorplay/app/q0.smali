@@ -14231,7 +14231,14 @@
     # 就发出，建链阻塞 1717ms 后失败，车机的 RFCOMM_SELECTED_PEER_ACCEPTED 直到
     # 3260ms 才到——比主动连接失败只晚 0.5s，说明两条连接在 BT 栈里互相排队。
     # 恢复 1.0.3.3 的 4s 只监听窗口，让车机先连上来，省掉这 2 秒。
-    const-wide/16 v0, 0xfa0
+    # 1.0.4-beta.11: 延迟改由 Java 层按「发起方」给出，不再写死常量。
+    #   AutoConnectMode.firstHitDelayMs() -> 用户手点 4 秒 / 自动连接 8 分钟。
+    #   为什么不能直接写死 8 分钟：这一段是**所有**主动连接的起点，用户手点
+    #   车机也走这里。17:18 日志里手点后 32 秒就连上了，改成 8 分钟会把手动
+    #   连接一起拖慢；而自动连接的 16 次失败（4 轮 × 4 次）又把原生 recovery
+    #   推到 exhausted。同一个延迟没法同时满足两种场景，只能按发起方分开。
+    invoke-static {}, Lcom/colorplay/app/AutoConnectMode;->firstHitDelayMs()J
+    move-result-wide v0
 
     .line 494
     .line 495

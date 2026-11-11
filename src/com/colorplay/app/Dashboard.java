@@ -78,6 +78,17 @@ public final class Dashboard {
     private LinearLayout actionRow;
     private TextView tvRetryHint;
 
+    /* 自检卡片（1.0.4-beta.11）：一屏看清「装的是哪个包」和「三个必要开关」。
+       背景：用户连续三次发来的日志里两次装的是旧包；三个开关（通知使用权 /
+       使用情况访问 / 后台弹出界面）每次重装都可能被系统重置，缺任何一个都
+       只是静默降级，日志里看不出来。这里把它们摆到界面上。 */
+    private TextView tvSelfCheck;
+
+    /* 断开时刻（wall clock，跨进程重启仍有效）。用于算「车机恢复中已等 N 秒」：
+       手动断开后服务会停、RFCOMM 监听拆掉，车机进入它自己的冷启动周期，
+       实测固定 60~80 秒才连回来（17:18 日志三次 78/79/78 秒）。 */
+    private static final String KEY_STOP_AT = "last_stop_at";
+
     /* 自动重连节流 */
     private long lastAutoRetryAt;
     private int autoRetryCount;
@@ -417,6 +428,109 @@ public final class Dashboard {
         tvTimes.setText("重试 " + uiPrefs().getInt("max_retries", 3) + " 次");
         settingRow.addView(tvTimes, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        /* 自检卡片：版本号 + 三个开关 + 上次连接耗时 */
+        tvSelfCheck = new TextView(ctx);
+        tvSelfCheck.setTextSize(11f);
+        tvSelfCheck.setTextColor(cMuted());
+        tvSelfCheck.setPadding(dp(2), dp(8), dp(2), 0);
+        tvSelfCheck.setLineSpacing(dp(2), 1f);
+        tvSelfCheck.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                renderSelfCheck();
+            }
+        });
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        scLp.topMargin = dp(4);
+        rootPanel.addView(tvSelfCheck, scLp);
+        renderSelfCheck();
+    }
+
+    /**
+     * 渲染自检信息。点击卡片可重新检查（用户切出去开完开关再回来）。
+     *
+     * <p>为什么要有这块：三个开关缺任何一个都只是<b>静默降级</b>——媒体键不跟前台、
+     * 拉不起 Car+，而日志里看不出「是因为权限没给」。版本号同理：已经出现过两次
+     * 用户装的是旧包却以为是新版。</p>
+     */
+    private void renderSelfCheck() {
+        if (tvSelfCheck == null) {
+            return;
+        }
+        boolean nls = notificationAccess();
+        boolean usage = usageAccess();
+        boolean overlay = canDrawOverlays();
+        StringBuilder sb = new StringBuilder(120);
+        sb.append("自检 · ").append(appVersion());
+        sb.append('\n');
+        sb.append(mark(nls)).append(" 通知使用权   ")
+                .append(mark(usage)).append(" 使用情况访问   ")
+                .append(mark(overlay)).append(" 后台弹出界面");
+        long ms = 0L;
+        SharedPreferences ui = uiPrefs();
+        if (ui != null) {
+            ms = ui.getLong("last_connect_ms", 0L);
+        }
+        if (ms > 0L) {
+            sb.append('\n').append("上次连接耗时 ").append(ms / 1000L).append(" 秒");
+        }
+        if (!nls || !usage || !overlay) {
+            sb.append('\n').append("缺的项请到系统设置里打开：缺失不会报错，只会静默失效");
+        }
+        setTextIfChanged(tvSelfCheck, sb.toString());
+        tvSelfCheck.setTextColor((nls && usage && overlay) ? cMuted() : COLOR_WARN);
+    }
+
+    private String appVersion() {
+        try {
+            android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                    .getPackageInfo(ctx.getPackageName(), 0);
+            return pi.versionName + " (" + pi.versionCode + ")";
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static String mark(boolean ok) {
+        return ok ? "✓" : "✗";
+    }
+
+    /** 通知使用权：本包的通知监听器是否被勾选。 */
+    private boolean notificationAccess() {
+        try {
+            String flat = android.provider.Settings.Secure.getString(
+                    ctx.getContentResolver(), "enabled_notification_listeners");
+            return flat != null && flat.contains(ctx.getPackageName());
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 使用情况访问：AppOps 的 GET_USAGE_STATS 是否为 allowed。 */
+    private boolean usageAccess() {
+        try {
+            android.app.AppOpsManager aom = (android.app.AppOpsManager)
+                    ctx.getSystemService(Context.APP_OPS_SERVICE);
+            if (aom == null) {
+                return false;
+            }
+            int mode = aom.checkOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    android.os.Process.myUid(), ctx.getPackageName());
+            return mode == android.app.AppOpsManager.MODE_ALLOWED;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 后台弹出界面（ColorOS 需要单独授权，App 自己开不了）。 */
+    private boolean canDrawOverlays() {
+        try {
+            return android.provider.Settings.canDrawOverlays(ctx);
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private TextView makeMetricLine(String name, String value) {
@@ -488,6 +602,21 @@ public final class Dashboard {
             }
         }
 
+        /* 断开时刻记账：<b>只记「用户主动断开」这一种</b>。
+           那种情况下服务会停、RFCOMM 监听被拆掉，车机进入它自己的冷启动周期
+           （实测 60~80 秒）；而意外断开（信号 / 超时）车机那侧还活着，应该
+           立刻重连，绝不能也等 3 分钟。写进 prefs，App 重启后仍能接着算。 */
+        SharedPreferences uiStop = uiPrefs();
+        if (uiStop != null) {
+            if (running) {
+                if (uiStop.getLong(KEY_STOP_AT, 0L) != 0L) {
+                    uiStop.edit().remove(KEY_STOP_AT).apply();
+                }
+            } else if (uiStop.getLong(KEY_STOP_AT, 0L) == 0L && isUserStop(reason)) {
+                uiStop.edit().putLong(KEY_STOP_AT, System.currentTimeMillis()).apply();
+            }
+        }
+
         /* 本次进程里还没见过会话在跑时，state/reason 只可能是上次残留：
            既不该在界面上报「连接已断开」，也不该据此自动重连。 */
         if (running) {
@@ -526,6 +655,62 @@ public final class Dashboard {
         }
 
         autoReconnectTick(running, broken);
+        updateRecoveryHint(running);
+    }
+
+    /** 「车机恢复中」的窗口：实测手动断开后固定 60~80 秒才连回来。 */
+    private static final long RECOVERY_WINDOW_MS = 180000L;
+
+    /** 距离上次会话结束已等待的毫秒数；不在恢复窗口内返回 -1。 */
+    private long recoveryWaitedMs() {
+        SharedPreferences ui = uiPrefs();
+        if (ui == null) {
+            return -1L;
+        }
+        long stopAt = ui.getLong(KEY_STOP_AT, 0L);
+        if (stopAt == 0L) {
+            return -1L;
+        }
+        long waited = System.currentTimeMillis() - stopAt;
+        if (waited < 0L || waited > RECOVERY_WINDOW_MS) {
+            /* 负数 = 系统时间被改过；超过 3 分钟 = 已经不是「冷启动中」而是连不上，
+               两种情况都不该再给出「再等等就好」的暗示。 */
+            return -1L;
+        }
+        return waited;
+    }
+
+    private boolean recovering() {
+        return recoveryWaitedMs() >= 0L;
+    }
+
+    /**
+     * 「车机恢复中，已等 N 秒」。
+     *
+     * <p>手动断开会停服务、拆 RFCOMM 监听，车机随即进入它自己的冷启动周期。
+     * 17:18 日志实测三次：78 / 79 / 78 秒（误差 1 秒），且这期间 App 发的
+     * 主动连接 4 次全部 5.15 秒超时——手机做什么都改变不了车机节奏。
+     * 能做的只是把「黑屏 70 秒」从「是不是坏了」变成「还有 30 秒」。</p>
+     */
+    private void updateRecoveryHint(boolean running) {
+        TextView tv = tvRetryHint;
+        if (tv == null || running) {
+            return;
+        }
+        long waited = recoveryWaitedMs();
+        if (waited < 0L) {
+            return;
+        }
+        long sec = waited / 1000L;
+        String hint;
+        if (sec < 60L) {
+            hint = "车机恢复中，已等 " + sec + " 秒（通常 60~80 秒）";
+        } else if (sec < 85L) {
+            hint = "车机恢复中，已等 " + sec + " 秒，快好了";
+        } else {
+            hint = "车机恢复中，已等 " + sec + " 秒，偏久，可点重新连接";
+        }
+        setTextIfChanged(tv, hint);
     }
 
     /** 仅在状态变化时调用一次，负责全部文本与可见性写入 */
@@ -595,10 +780,14 @@ public final class Dashboard {
 
         /* 断线原因卡片 + 重试入口 */
         String human = humanReason(reason, state, running);
-        if ((human == null || human.length() == 0) && !broken) {
+        boolean rec = !running && recovering();
+        if ((human == null || human.length() == 0) && !broken && !rec) {
             reasonCard.setVisibility(View.GONE);
         } else {
-            setTextIfChanged(tvReason, human != null && human.length() > 0 ? human : "连接已断开");
+            String title = human != null && human.length() > 0
+                    ? human
+                    : (rec ? "等待车机连接" : "连接已断开");
+            setTextIfChanged(tvReason, title);
             tvReason.setVisibility(View.VISIBLE);
             actionRow.setVisibility(View.VISIBLE);
             if (tvRetryHint != null && tvRetryHint.getText().length() == 0) {
@@ -632,6 +821,15 @@ public final class Dashboard {
         return true;
     }
 
+    /** 是不是「用户点了断开」——只有这一种断法才会让车机进入 60~80 秒冷启动。 */
+    private boolean isUserStop(String reason) {
+        if (reason == null || reason.length() == 0) {
+            return false;
+        }
+        String r = upperOf(reason);
+        return r.contains("STOPPED BY USER") || r.contains("STOPPED_BY_USER");
+    }
+
     /** reason 大写缓存：未变化时不再重复 toUpperCase */
     private String upperOf(String s) {
         if (s == upperReasonSrc && upperReasonCache != null) {
@@ -652,10 +850,16 @@ public final class Dashboard {
         if (!broken) {
             return;
         }
-        /* 后台连接守护在跑时整轮让位：它正在按 4 秒节奏补发同一件事，
+        /* 后台连接守护在跑时整轮让位：它正在按退避节奏补发同一件事，
            两边同时跑只会互相打断，还会把重试次数各算一遍。
-           守护最长 45 秒，收手之后这里立刻接手。 */
+           守护最长 8 分钟，收手之后这里立刻接手。 */
         if (AutoConnectMode.isGuarding()) {
+            return;
+        }
+        /* 车机正在冷启动（手动断开后的 60~80 秒）时也不补发：日志实测这段
+           时间里每次主动连接都是 5.15 秒超时、4 次全失败，补发只会制造噪音，
+           还会把原生 recovery 推到 exhausted。3 分钟后本判断自动失效。 */
+        if (recovering()) {
             return;
         }
         SharedPreferences ui = uiPrefs();
