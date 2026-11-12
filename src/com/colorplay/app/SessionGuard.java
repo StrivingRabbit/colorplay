@@ -245,8 +245,15 @@ public final class SessionGuard {
                    **真实的**会话结束都会被同一个标记继续吞掉 —— endSession()
                    不执行，sInSession 永真、sSucceeded 不复位、本机音乐不恢复。
                    换传输在一个会话里只发生一次，令牌用掉就该失效。 */
+                long age = SystemClock.elapsedRealtime() - created;
                 sLastLinkCreatedAt = 0L;
-                emit("END_IGNORED reason=handoff 旧传输收尾，新连接已在建立中（不判失败）");
+                /* 带上 age / stage / succeeded 三列：真机上如果出现「一次真实的
+                   会话结束被当成 handoff 吞掉」，靠这三列能当场看出来，而不是
+                   只能等「音乐没恢复」这种间接症状。 */
+                emit("END_IGNORED reason=handoff age=" + age + "ms"
+                        + " stage=" + sStage
+                        + " succeeded=" + sSucceeded
+                        + " 旧传输收尾，不判失败也不 endSession");
                 return;
             }
             if (!sSucceeded) {

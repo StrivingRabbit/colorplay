@@ -12,6 +12,9 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.SystemClock;
+import android.text.Spannable;
+import android.text.SpannableStringBuilder;
+import android.text.style.ForegroundColorSpan;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
@@ -159,6 +162,9 @@ public final class Dashboard {
     private int sOw;
     private int sOh;
     private boolean sBroken;
+    /* 「车机恢复中」也是渲染输入：3 分钟窗口到期时，state/reason 可能一个字
+       都没变，若它不进签名，卡片会一直挂着「等待车机连接」不撤。 */
+    private boolean sRec;
 
     /* 已渲染的格式化结果，数值不变时不重新拼接/格式化 */
     private String renderedFps = "";
@@ -236,8 +242,19 @@ public final class Dashboard {
     /** 供 MainActivity.U1() 调用 */
     public static void refresh(Activity a) {
         Dashboard d = DashboardHolder.INSTANCE;
-        if (d != null && d.activity == a) {
+        if (d == null) {
+            return;
+        }
+        if (d.activity == a) {
             d.refresh();
+            return;
+        }
+        /* Activity 重建（旋屏 / 自动深色触发 recreate）时 onCreate 会重新
+           attach 并覆盖 INSTANCE；但在那之前的 U1() 拿到的是旧实例，原来
+           只是静默 return，静态单例会一直强引用着已销毁的 Activity。
+           顺手把失效引用清掉，不让这次「跳过」变成泄漏。 */
+        if (d.activity == null || d.activity.isFinishing() || d.activity.isDestroyed()) {
+            DashboardHolder.INSTANCE = null;
         }
     }
 
@@ -316,6 +333,10 @@ public final class Dashboard {
             label.setTextColor(cMuted());
             /* 去掉字体自带上下留白，保证圆点与文字在同一条垂直中线上 */
             label.setIncludeFontPadding(false);
+            /* 七列等宽：窄屏或用户调大字体时，若允许换行，某一列会突然变成
+               两行、把整排高度拉歪。单行 + 尾部省略号比换行稳定。 */
+            label.setSingleLine(true);
+            label.setEllipsize(android.text.TextUtils.TruncateAt.END);
             stageLabels[i] = label;
 
             col.addView(dot);
@@ -371,6 +392,16 @@ public final class Dashboard {
         retryBtn.setText("重新连接");
         retryBtn.setTextSize(12f);
         retryBtn.setAllCaps(false);
+        /* 原生 Button 会带主题色背景 / 48dp 最小高度 / 阴影，在浅色卡片里
+           显得突兀。统一成圆角色块，与页面其它控件同一套语言。 */
+        retryBtn.setTextColor(0xFFFFFFFF);
+        retryBtn.setBackground(makeRoundBg(dark ? 0xFF2F6BCB : 0xFF4C8DF6, dp(8)));
+        retryBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        retryBtn.setMinHeight(0);
+        retryBtn.setMinimumHeight(0);
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            retryBtn.setStateListAnimator(null);
+        }
         retryBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -417,7 +448,15 @@ public final class Dashboard {
         final TextView tvTimes = new TextView(ctx);
         tvTimes.setTextSize(12f);
         tvTimes.setTextColor(COLOR_ACTIVE);
-        tvTimes.setPadding(dp(8), dp(4), dp(8), dp(4));
+        tvTimes.setPadding(dp(10), dp(5), dp(10), dp(5));
+        /* 原来是一行蓝色裸文字，看不出能点。加一层淡底 + 细描边明示可交互。 */
+        Drawable chip = makeRoundBg(dark ? 0x2258A6FF : 0x1458A6FF, dp(8));
+        try {
+            ((GradientDrawable) chip).setStroke(1,
+                    dark ? 0x4458A6FF : 0x3358A6FF);
+        } catch (Throwable ignored) {
+        }
+        tvTimes.setBackground(chip);
         tvTimes.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -442,9 +481,9 @@ public final class Dashboard {
         /* 自检卡片：版本号 + 三个开关 + 上次连接耗时 */
         tvSelfCheck = new TextView(ctx);
         tvSelfCheck.setTextSize(11f);
-        tvSelfCheck.setTextColor(cMuted());
-        tvSelfCheck.setPadding(dp(2), dp(8), dp(2), 0);
-        tvSelfCheck.setLineSpacing(dp(2), 1f);
+        tvSelfCheck.setTextColor(cSub());
+        tvSelfCheck.setPadding(dp(10), dp(9), dp(10), dp(9));
+        tvSelfCheck.setLineSpacing(dp(3), 1f);
         tvSelfCheck.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -453,7 +492,7 @@ public final class Dashboard {
         });
         LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        scLp.topMargin = dp(4);
+        scLp.topMargin = dp(10);
         rootPanel.addView(tvSelfCheck, scLp);
         renderSelfCheck();
     }
@@ -472,32 +511,39 @@ public final class Dashboard {
         boolean nls = notificationAccess();
         boolean usage = usageAccess();
         boolean background = backgroundRunAllowed();
-        StringBuilder sb = new StringBuilder(120);
-        sb.append("自检 · ").append(appVersion());
-        sb.append('\n');
-        sb.append(mark(nls)).append(" 通知使用权   ")
-                .append(mark(usage)).append(" 使用情况访问   ")
-                .append(mark(background)).append(" 后台运行");
-        long ms = 0L;
-        SharedPreferences ui = uiPrefs();
-        if (ui != null) {
-            ms = ui.getLong("last_connect_ms", 0L);
-        }
-        if (ms > 0L) {
-            sb.append('\n').append("上次连接耗时 ").append(ms / 1000L).append(" 秒");
-        }
         boolean allOk = nls && usage && background;
+        boolean stateChanged = lastSelfCheckAllOk != allOk;
         /* 供 refresh() 决定下一次多久再查：缺项时查得勤，全 ✓ 时查得稀。 */
         lastSelfCheckAllOk = allOk;
-        if (!allOk) {
-            sb.append('\n').append("缺的项请到系统设置里打开：缺失不会报错，只会静默失效");
-            sb.append('\n').append(selfCheckDiag(nls, usage, background));
+
+        /* 分段着色：只有 ✗ 是橙色、✓ 是绿色，版本号与说明文字回到中性色。
+           beta.14 之前整块按「是否有缺项」染成橙色，连版本号和诊断行一起
+           变橙，看起来像整张卡片都在报错。 */
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        appendSpan(sb, "自检 · " + appVersion() + "\n", cMuted());
+        appendCheck(sb, nls, "通知使用权");
+        appendSpan(sb, "   ", cMuted());
+        appendCheck(sb, usage, "使用情况访问");
+        appendSpan(sb, "   ", cMuted());
+        appendCheck(sb, background, "后台运行");
+        SharedPreferences ui = uiPrefs();
+        long ms = ui == null ? 0L : ui.getLong("last_connect_ms", 0L);
+        if (ms > 0L) {
+            appendSpan(sb, "\n上次连接耗时 " + (ms / 1000L) + " 秒", cMuted());
         }
-        setTextIfChanged(tvSelfCheck, sb.toString());
-        int want = allOk ? cMuted() : COLOR_WARN;
-        /* 颜色相同时不重设：setTextColor 会 invalidate 一次，这段现在会周期性跑。 */
-        if (tvSelfCheck.getCurrentTextColor() != want) {
-            tvSelfCheck.setTextColor(want);
+        if (!allOk) {
+            appendSpan(sb, "\n缺的项请到系统设置里打开：缺失不会报错，只会静默失效", cSub());
+            appendSpan(sb, "\n" + selfCheckDiag(nls, usage, background), cMuted());
+        }
+        /* 必须直接 setText(CharSequence)：setTextIfChanged 走的是 String
+           比较，会把 span 丢掉。本方法本来就是低频（缺项 3 秒 / 全 ✓ 60 秒
+           / 点击），不需要那层节流。 */
+        tvSelfCheck.setText(sb);
+        if (stateChanged || tvSelfCheck.getBackground() == null) {
+            int fill = allOk
+                    ? (dark ? 0x14FFFFFF : 0x0A000000)
+                    : 0x1AF0883E;
+            tvSelfCheck.setBackground(makeRoundBg(fill, dp(8)));
         }
     }
 
@@ -515,8 +561,18 @@ public final class Dashboard {
         }
     }
 
-    private static String mark(boolean ok) {
-        return ok ? "✓" : "✗";
+    /** 给自检行的一段文字单独上色，避免整块卡片被染成「报错色」。 */
+    private void appendSpan(SpannableStringBuilder sb, String s, int color) {
+        int start = sb.length();
+        sb.append(s);
+        sb.setSpan(new ForegroundColorSpan(color), start, sb.length(),
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
+
+    /** ✓ 绿 / ✗ 橙，名称保持中性色。 */
+    private void appendCheck(SpannableStringBuilder sb, boolean ok, String name) {
+        appendSpan(sb, ok ? "✓ " : "✗ ", ok ? COLOR_OK : COLOR_WARN);
+        appendSpan(sb, name, cSub());
     }
 
     /**
@@ -536,8 +592,23 @@ public final class Dashboard {
         try {
             String flat = android.provider.Settings.Secure.getString(
                     ctx.getContentResolver(), "enabled_notification_listeners");
-            d.append(" NLS=").append(flat != null && flat.contains(ctx.getPackageName())
-                    ? "pkg" : "none");
+            String cn = new android.content.ComponentName(
+                    ctx, MediaKeyRouter.MediaKeyListener.class).flattenToString();
+            boolean exact = false;
+            boolean pkg = false;
+            if (flat != null) {
+                pkg = flat.contains(ctx.getPackageName());
+                for (String item : flat.split(":")) {
+                    if (cn.equals(item)) {
+                        exact = true;
+                        break;
+                    }
+                }
+            }
+            /* 三态：精确组件 / 只匹配到包 / 完全没有。beta.14 只报 pkg 或 none，
+               会出现「第一项 ✗ 但 NLS=pkg」这种看似矛盾的组合 —— 包在列表里
+               不等于 manifest 里声明的那个监听组件被勾选。 */
+            d.append(" NLS=").append(exact ? "component" : (pkg ? "pkg-only" : "none"));
         } catch (Throwable t) {
             d.append(" NLS=?");
         }
@@ -733,10 +804,14 @@ public final class Dashboard {
         }
 
         boolean broken = !stale && !running && isBroken(reason);
+        /* 提前算「恢复中」并纳入渲染签名。render() 里会再算一次，结果一致，
+           但只有放进 unchanged 判断，3 分钟窗口到期的那一帧才会重绘。 */
+        boolean rec = !running && recovering();
 
         /* 状态完全未变时跳过全部 UI 写入：连接稳定期间 CPU 占用接近 0 */
         boolean unchanged = running == sRunning
                 && stale == sStale
+                && rec == sRec
                 && fpsX100 == sFpsX100
                 && fpsStale == sFpsStale
                 && w == sW && h == sH && ow == sOw && oh == sOh
@@ -758,6 +833,7 @@ public final class Dashboard {
             sOw = ow;
             sOh = oh;
             sBroken = broken;
+            sRec = rec;
             render(running, stale ? "" : state, stale ? "" : reason,
                     audio, fit, fpsX100, fpsStale, w, h, ow, oh, broken);
         }

@@ -21,10 +21,14 @@
 版本：1.0.4-beta.14（versionCode 1000414）
 更新日期：2026-11-12
 基线：**1.0.4-beta.13**
-性质：**交付后四轮 Review；连接策略不变，修判定、协同与可观测性**
+性质：**交付后五轮 Review + 模拟器逻辑验证；连接策略不变**
 
 beta.13 已装到手机，故新开版本号，不在 `1000413` 上覆盖第二个内容不同的包。
 本版**不改**手点 25 秒 / 自动 8 分钟、守护窗口、车机恢复窗口这些已验证的策略。
+
+> **补修说明（2026-11-12）**：beta.14 交付后**未装到手机**，所以下面「第五轮」
+> 的修复按约定并回同一个 `versionCode 1000414` 重建，没有新开 beta.15；
+> 版本说明的基线仍是 beta.13。手里若已有早先那份 beta.14 包，请覆盖重装。
 
 ## 第一轮 · 状态机与判定正确性
 
@@ -66,6 +70,54 @@ beta.13 已装到手机，故新开版本号，不在 `1000413` 上覆盖第二�
 
 另修过时注释：类注释补「查看 ≠ 补发」的完整分支指引，`startGuard` 的「四种只等不补发」改为七种，`SessionGuard` 状态模型补换传输例外。
 
+## 第五轮 · 模拟器逻辑验证、界面排版与失败路径
+
+### 用模拟器跑出来的结论
+
+`emulator-5554`（Android 15 / 1080×2220）注入 `auto_connect=1` +
+`selected_address` 后冷启动，拿到完整的守护时间线：
+
+| 相对时刻 | 事件 |
+|---|---|
+| +0.000s | `CARPLUS_AUTO mark reason=receiver` |
+| +0.001s | `guard start ... link=down ready=down caller=main handler=main` |
+| +0.250s | `BOOT app=1.0.4-beta.14/1000414 auto=1 addr=1 consent=1` |
+| +0.250s | `autoConnect skipped-throttled`（8 秒节流） |
+| +2.002s | `guard tick state=throttled` |
+| +6.009s | `guard retry n=1` → `autoConnect started reason=guard-1` |
+| +10.02s | `guard retry n=2`，之后按 8 / 16 / 30 秒退避 |
+
+**结论：守护 tick 机制本身是好的**，主线程 `Handler`、退避、补发、
+`markPending` 全都在跑。19:24 真机日志里「start 之后既无 stop 也无 tick」
+不能再简单归咎于「ColorOS 把主线程冻了」；下一份真机日志请用 `guard start`
+的 `ready=` 列区分「判定没走通」与「导出日志通道断了」。**本版仍不改架构。**
+
+### 本轮修掉的问题
+
+| # | 问题 | 后果 | 修复 |
+|---|---|---|---|
+| 19 | `start()` 的 `blocked:` / `failed:` 两种 outcome 不在挂守护的条件里 | START 被后台启动限制挡掉时，START 没发出、守护也没挂 —— 自动连接永久放弃，下一次机会要等用户切界面 | 两种 outcome 同样挂守护；失败已 `rollbackStart`、不占节流窗口，6 次盲发上限仍会收手 |
+| 20 | `CarPlusAuto.markPending()` 每次补发都刷新 `sWantAt` | 守护每 4~30 秒补发一次，10 分钟意图 TTL 被无限续期；守护收手后用户隔很久打开 App 仍会被突然弹进 Car+（模拟器 `mark reason=guard-N (refresh)` 逐轮证实） | 只在「新意图」时记 `sWantAt` |
+| 21 | `Dashboard.refresh()` 的「状态未变就跳过整段 UI」签名里没有 `recovering()` | 3 分钟恢复窗口到期时 state/reason 可能一个字没变 → 卡片一直挂着「等待车机连接」不撤 | 把 `rec` 纳入签名，窗口到期那一帧必定重绘 |
+| 22 | `noteStart()` 在锁外分两步写 `sStarted` / `sLastStartAt`，`start()` / `rollbackStart()` 在锁内读写 | 并发时锁内可能读到「已置 true、时间戳还是旧值」的中间态，节流判断失真 | `noteStart()` 加锁，`startedWithin()` 取锁内快照 |
+| 23 | `selfCheckDiag()` 的 `NLS=` 用「包名是否出现在列表里」判断 | 会出现「第一项 ✗ 但 `NLS=pkg`」这种看似矛盾的组合：包在列表里 ≠ manifest 声明的监听组件被勾选 | 改三态 `component` / `pkg-only` / `none` |
+| 24 | `guard start` 的 `handler=main` 是硬编码字符串 | 以后真把守护挪到独立线程，这一列会说谎 | 从 `GUARD_HANDLER.getLooper()` 实际取 |
+| 25 | 守护顺利补发时全程只有第一次等待会打一行 tick 日志 | 日志里看不到「守护从等待转为真的在补发」 | 补发成功也记一次 `guard tick state=retry` |
+| 26 | `SessionGuard.END_IGNORED` 不带上下文 | 万一一次真实会话结束被当成 handoff 吞掉，只能靠「音乐没恢复」间接发现 | 加 `age= / stage= / succeeded=` 三列 |
+| 27 | `Dashboard.refresh(Activity)` 拿到旧实例时只静默 return | 静态单例一直强引用已销毁的 Activity | 旧 Activity 已 finishing/destroyed 时清空引用 |
+| 28 | 类注释的持久化键表只列 1 个本类新增键，实际有 4 个；`last_connect_ms` 是散落的字面量 | 改键名容易漏改一侧 | 补全键表、提成 `KEY_CONNECT_MS` 常量；`NO_TOKEN` 声明与注释挤在一行也拆开 |
+
+### 界面排版（同一版内）
+
+| 位置 | 原来 | 现在 |
+|---|---|---|
+| 自检卡片 | 有缺项时整块文字染成橙色，连版本号和诊断行一起 | 分段着色：✓ 绿 / ✗ 橙，说明文字中性色；加淡橙（缺项）/ 淡灰（全 ✓）圆角底，与设置行拉开间距 |
+| 「重试 N 次」 | 蓝色裸文字，看不出能点 | 淡蓝圆角底 + 细描边 |
+| 「重新连接」 | 原生 Button（主题色底、48dp 最小高度、阴影） | 统一圆角色块，去掉最小高度与阴影 |
+| 七段阶段条 | 标签允许换行，窄屏/大字体下某列变两行把整排拉歪 | 单行 + 尾部省略号 |
+
+连接策略与所有耗时参数一律未动。
+
 ## 判读
 
 | 现象 | 关键字 |
@@ -73,13 +125,17 @@ beta.13 已装到手机，故新开版本号，不在 `1000413` 上覆盖第二�
 | 守护真的活着 | `guard start ... link=… ready=… caller=… handler=main` → `guard tick state=…` → `guard stop reason=connected` 成对出现 |
 | 守护挂上时其实已连好 | `guard start ... ready=up`，则 2 秒后应有 `stop reason=connected`；没有就是 tick 没跑 |
 | 补发没发出去 | `guard tick state=deferred`（不再虚报 `guard retry n=`，也不每 4 秒刷一行） |
-| 换传输 | `END_IGNORED reason=handoff`（每个会话只应出现一次） |
+| 守护真的在补发 | `guard tick state=retry` + `guard retry n=` |
+| 换传输 | `END_IGNORED reason=handoff age=… stage=… succeeded=…`（每个会话只应出现一次） |
 | 失败判定被吞 | `FAILURE_SKIPPED ... 现场窗口为空` |
-| 自检仍为叉 | `诊断 api=NUB NLS=pkg AppOps=0 Battery=yes` 里的原值 |
+| 自检仍为叉 | `诊断 api=--- NLS=component\|pkg-only\|none AppOps=0 Battery=no` 里的原值 |
 
 ## 已知限制
 
-- 守护仍是进程内主线程 Handler；**19:24 日志里 `guard start` 后无 `stop` 的现象仍未解释**。本版只补证据（状态快照与 tick 日志），不凭猜测改架构。若下一份日志仍是 start 无 tick，下一步才把它挪到独立 `HandlerThread`。
+- 守护仍是进程内主线程 Handler。**模拟器已证实 tick / 退避 / 补发都能正常跑**，
+  所以 19:24 日志里 `guard start` 后无 `stop` 的现象应优先查「判定没走通」或
+  「导出日志通道断了」，而不是直接改架构。下一份真机日志若 `ready=up` 却仍
+  无 `stop`，且连一行 `guard tick` 都没有，才考虑独立 `HandlerThread`。
 - `sManualAt` 的落盘兜底只在能拿到 Application Context 时生效；开机广播拉起的进程不经过 App，本来就该走 8 分钟。
 - 真车与盒子回归仍未做；播放 / 暂停切换键、iDrive 旋钮、「不打开 App 后台自动连接」仍不支持。
 

@@ -103,8 +103,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       <td>上次连接的车机地址</td></tr>
  *   <tr><td>{@code auto_connect_current_wifi}</td><td>{@link #remember}</td>
  *       <td>上次手动连接是否使用「当前 WLAN 直连」模式</td></tr>
+ *   <tr><td>{@code last_stop_at}</td><td>Dashboard（墙钟）</td>
+ *       <td>用户主动断开的时刻，{@link #recoveringFromUserStop} 与面板共用</td></tr>
+ *   <tr><td>{@code last_manual_at}</td><td>{@link #cancelGuard}（墙钟）</td>
+ *       <td>最近一次手动接管；进程被回收后 {@link #firstHitDelayMs()} 靠它兜底</td></tr>
+ *   <tr><td>{@code last_connect_ms}</td><td>{@link #cancelGuard}</td>
+ *       <td>守护挂上到连好的耗时，只给面板自检卡片显示</td></tr>
  * </table>
- * handle 不落盘，是刻意设计，不是遗漏。</p>
+ * handle 不落盘，是刻意设计，不是遗漏。后三键与 Dashboard 共享，
+ * 改名字必须同时改两边；本轮已把字面量提成常量，避免散落。</p>
  *
  * <p><b>边界（谁决定「要不要连」，谁决定「怎么连」）</b>：
  * <table border="1">
@@ -140,10 +147,12 @@ public final class AutoConnectMode {
     private static final String PREFS = "wireless-ui";
     private static final String KEY_AUTO = "auto_connect";
     private static final String KEY_ADDR = "selected_address";
-    /** 本类新增的唯一持久化键：上次手动连接是否走「当前 WLAN 直连」。 */
+    /** 上次手动连接是否走「当前 WLAN 直连」。完整键表见类注释。 */
     private static final String KEY_MODE = "auto_connect_current_wifi";
     /** 最近一次「用户手动接管」的墙钟时刻；进程被回收后 {@link #firstHitDelayMs()} 靠它兜底。 */
     private static final String KEY_MANUAL_AT = "last_manual_at";
+    /** 「守护挂上 → 连好」的耗时，Dashboard 自检卡片读同一个键。 */
+    private static final String KEY_CONNECT_MS = "last_connect_ms";
 
     private static final String ACTION_START = "com.colorplay.app.WIRELESS_START";
     private static final String SERVICE_CLS = "com.colorplay.app.WirelessCarPlayService";
@@ -229,7 +238,8 @@ public final class AutoConnectMode {
     /** 两次自动启动的最小间隔：onResume 会反复触发，别把正在建立的会话打了又打。 */
     private static final long MIN_START_GAP_MS = 8000L;
 
-    /** 非等待线程发起的启动用这个 token（不参与代次校验）。 */    private static final int NO_TOKEN = -1;
+    /** 非等待线程发起的启动用这个 token（不参与代次校验）。 */
+    private static final int NO_TOKEN = -1;
 
     /** 反射缓存：{@code c0.g(Context,String)} 把诊断写进 App 导出日志。 */
     private static volatile Method sLogMethod;
@@ -574,6 +584,11 @@ public final class AutoConnectMode {
            已经发过 START —— 当作「可能正在连」，不补发。
            和 guardTick() 里「UNKNOWN 只等待、不补发」必须一致，
            否则反射一旦坏掉，onResume 每 8 秒就会打断一次正在建立的会话。 */
+        /* {@code sStarted} 是<b>进程级单调标志</b>：一旦本进程发出过任何 START
+           就一直为真（只有启动失败时 rollbackStart 才撤回）。这里要的正是这个
+           语义 —— 「本进程已经尝试过，状态又读不出来，就别再补一发」。
+           不要用「距上次 START 几秒内」去替换它：反射长时间查不到时，那样会
+           周期性打断可能已经建立好的会话。 */
         boolean unknownAfterStart = link == LINK_UNKNOWN && sStarted;
         long now = SystemClock.elapsedRealtime();
         synchronized (LOCK) {
@@ -650,7 +665,15 @@ public final class AutoConnectMode {
         if ("started".equals(outcome)
                 || "skipped-throttled".equals(outcome)
                 || "skipped-running".equals(outcome)
-                || "skipped-unknown".equals(outcome)) {
+                || "skipped-unknown".equals(outcome)
+                || outcome.startsWith("blocked:")
+                || outcome.startsWith("failed:")) {
+            /* 启动被后台限制 / 组件异常挡掉时<b>更要挂守护</b>：这是它唯一能
+               兜底的场景，而且失败已 rollbackStart、不占节流窗口。
+               beta.14 之前这两种 outcome 被漏在条件外 —— START 一次没发出去，
+               守护也没挂，自动连接就此永久放弃（下一次机会要等用户切界面）。
+               守护有 6 次盲发上限与 8 分钟窗口，不会变成无限重试。
+               {@code cancelled-superseded} 仍不挂：那是用户手动接管取消了等待线程。 */
             startGuard(c, addr, reason);
         }
         /* 返回「是否真的发出了 START」：守护据此决定要不要消耗一次补发额度。
@@ -703,13 +726,24 @@ public final class AutoConnectMode {
      * 刚建立起来的会话再发一次。</p>
      */
     public static void noteStart(String reason) {
-        sStarted = true;
-        sLastStartAt = SystemClock.elapsedRealtime();
+        /* 与 {@link #start} / {@link #rollbackStart} 同一把锁：这两个字段是
+           一个整体语义，锁外分两步写会让锁内读到「sStarted 已是 true、
+           sLastStartAt 还是旧值」的中间态，节流判断随之失真。 */
+        synchronized (LOCK) {
+            sStarted = true;
+            sLastStartAt = SystemClock.elapsedRealtime();
+        }
     }
 
     /** 距离上一次发出 START 是否在 {@code ms} 以内（给 {@code Dashboard} 让位用）。 */
     public static boolean startedWithin(long ms) {
-        return sStarted && SystemClock.elapsedRealtime() - sLastStartAt < ms;
+        boolean started;
+        long at;
+        synchronized (LOCK) {
+            started = sStarted;
+            at = sLastStartAt;
+        }
+        return started && SystemClock.elapsedRealtime() - at < ms;
     }
 
     /* ---- q0 的「首次主动连接」延迟由这里决定 ----
@@ -849,7 +883,9 @@ public final class AutoConnectMode {
                 + " link=" + linkName(linkState())
                 + " ready=" + linkName(readyState())
                 + " caller=" + Thread.currentThread().getName()
-                + " handler=main");
+                /* 别硬写 main：以后真把守护挪到独立 HandlerThread 时，
+                   这一列仍要如实反映，否则又是一处「说明与实现不符」。 */
+                + " handler=" + handlerName());
         GUARD_HANDLER.removeCallbacks(GUARD_TASK);
         GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_FIRST_MS);
     }
@@ -883,7 +919,7 @@ public final class AutoConnectMode {
                自检卡片的「上次连接耗时」变成一个假的漂亮数字。 */
             if ("connected".equals(reason) && age >= MIN_CONNECT_SAMPLE_MS) {
                 try {
-                    prefs(c).edit().putLong("last_connect_ms", age).apply();
+                    prefs(c).edit().putLong(KEY_CONNECT_MS, age).apply();
                 } catch (Throwable ignored) {
                     /* 落盘失败不影响主流程 */
                 }
@@ -1051,6 +1087,10 @@ public final class AutoConnectMode {
                 }
             }
             wait = nextDelay(tries + 1);
+            /* 模拟器实测：守护一路顺利补发时，全程只有第一次等待会打一行
+               {@code guard tick state=throttled}，后面几轮因为状态没变化而静默。
+               加一个 retry 状态，让「守护从等待转为真的在补发」也留一次痕。 */
+            noteGuardState(c, "retry");
             log(c, "guard retry n=" + (tries + 1) + " age=" + age + "ms"
                     + " next=" + wait + "ms"
                     + " mode=" + (handle != 0L ? "wlan" : "bt-wait"));
@@ -1277,6 +1317,16 @@ public final class AutoConnectMode {
     /** {@link #linkState()} 的三态转成日志里的一列。 */
     private static String linkName(int link) {
         return link == LINK_UP ? "up" : (link == LINK_DOWN ? "down" : "unknown");
+    }
+
+    /** 守护实际跑在哪个 Looper 上（日志列，不硬编码）。 */
+    private static String handlerName() {
+        Looper lp = GUARD_HANDLER.getLooper();
+        if (lp == Looper.getMainLooper()) {
+            return "main";
+        }
+        Thread t = lp.getThread();
+        return t == null ? "other" : t.getName();
     }
 
     /* ---- 「用户刚主动断开」的静默期 ----

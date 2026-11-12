@@ -175,8 +175,15 @@ public final class CarPlusAuto {
                    下一次 arm 不能把它误判成「用户点车机置的」而丢掉新意图。 */
                 fresh = !sWant;
                 sWant = true;
-                sWantAt = now;
                 if (fresh) {
+                    /* 意图产生时刻只在「新意图」时记。守护每 4~30 秒补发一次
+                       START 都会走到这里，若每次都刷新 sWantAt，PENDING_TTL_MS
+                       （10 分钟）就被无限续期 —— 守护 8 分钟收手之后，用户隔
+                       很久再打开 App 仍会被突然弹进 Car+，正是类注释里
+                       「他可能只是想改设置」要避免的场景。
+                       模拟器日志已经证实这个续期确实在发生：
+                       mark reason=guard-1/2/3/4 (refresh) 每轮都来一次。 */
+                    sWantAt = now;
                     sArmCount = 0;
                     sArmInstance = NO_INSTANCE;
                 }
