@@ -264,20 +264,38 @@ public final class SessionGuard {
         }
     }
 
+    /**
+     * 诊断回灌过滤。{@link #feed} 对<b>每一行日志</b>都要调一次，原来无条件做
+     * 13 次 {@code startsWith}；而全部 13 个前缀的首字母只落在 H/M/S/C/D/A 六种上。
+     * 按首字母分派后，绝大多数原生日志行一次 {@code charAt} 就能退出。
+     *
+     * <p>等价性：每个分支里只放首字母与 case 完全一致的前缀，命中集合与逐条
+     * {@code startsWith} 的或运算逐字相同；{@code feed} 已保证 line 非空。</p>
+     */
     private static boolean isDiagnosticEcho(String line) {
-        return line.startsWith("HID_DIAG_")
-                || line.startsWith("HID_FIX_")
-                || line.startsWith("HID_IAP2_")
-                || line.startsWith("MEDIA_ROUTE")
-                || line.startsWith("SCREEN_WAKE")
-                || line.startsWith("CARPLUS_AUTO")
-                || line.startsWith("CONNSEL_")
-                || line.startsWith("DIAG_AUDIO_")
-                || line.startsWith("SESSION_GUARD ")
-                || line.startsWith("AUDIO_RESCUE")
-                || line.startsWith("AUDIO_STATE_CLEARED")
-                || line.startsWith("AUDIO_FLOW_STALL")
-                || line.startsWith("AUDIO_THREAD_PRIORITY");
+        switch (line.charAt(0)) {
+            case 'H':
+                return line.startsWith("HID_DIAG_")
+                        || line.startsWith("HID_FIX_")
+                        || line.startsWith("HID_IAP2_");
+            case 'M':
+                return line.startsWith("MEDIA_ROUTE");
+            case 'S':
+                return line.startsWith("SCREEN_WAKE")
+                        || line.startsWith("SESSION_GUARD ");
+            case 'C':
+                return line.startsWith("CARPLUS_AUTO")
+                        || line.startsWith("CONNSEL_");
+            case 'D':
+                return line.startsWith("DIAG_AUDIO_");
+            case 'A':
+                return line.startsWith("AUDIO_RESCUE")
+                        || line.startsWith("AUDIO_STATE_CLEARED")
+                        || line.startsWith("AUDIO_FLOW_STALL")
+                        || line.startsWith("AUDIO_THREAD_PRIORITY");
+            default:
+                return false;
+        }
     }
 
     // ---------------------------------------------------------------- 阶段

@@ -110,6 +110,15 @@ public final class CarPlusAuto {
 
     /** 上一次写进日志的状态串，用来只在状态变化时落一条，避免每 800ms 刷一行。 */
     private static volatile String sLastState = "";
+    /* tick() 每 800ms 跑一次。原来每次都先拼 10 段 state 字符串再比 equals，
+       绝大多数 tick 结果不变、拼出来的字符串立即被丢弃。改成直接比较五个
+       布尔输入，只有真的变化才构造字符串并落日志；输出条件与文本不变。 */
+    private static boolean sStateSeen;
+    private static boolean sStateReady;
+    private static boolean sStatePending;
+    private static boolean sStateHold;
+    private static boolean sStateWant;
+    private static boolean sStateOwned;
 
     private CarPlusAuto() {
     }
@@ -329,11 +338,24 @@ public final class CarPlusAuto {
                 want = sWant;
                 owned = sOwned;
             }
-            String state = "ready=" + ready + " pending=" + pendingOpen + " hold=" + onHold
-                    + " want=" + want + " owned=" + owned;
-            if (state.equals(sLastState)) {
+            /* 与旧 state.equals(sLastState) 完全等价：那 10 段文本只由这五个
+               布尔决定，且首轮（sStateSeen=false）必定输出一行。 */
+            if (sStateSeen
+                    && ready == sStateReady
+                    && pendingOpen == sStatePending
+                    && onHold == sStateHold
+                    && want == sStateWant
+                    && owned == sStateOwned) {
                 return;
             }
+            sStateSeen = true;
+            sStateReady = ready;
+            sStatePending = pendingOpen;
+            sStateHold = onHold;
+            sStateWant = want;
+            sStateOwned = owned;
+            String state = "ready=" + ready + " pending=" + pendingOpen + " hold=" + onHold
+                    + " want=" + want + " owned=" + owned;
             sLastState = state;
             log(a, "state " + state);
         } catch (Throwable ignored) {

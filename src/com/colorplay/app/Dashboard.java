@@ -109,6 +109,13 @@ public final class Dashboard {
        三个检查都要跨进程查询，不能每 600ms 做。 */
     private long lastSelfCheckAt;
     private boolean lastSelfCheckAllOk;
+    /** 上次真正写进 tvSelfCheck 的文本；内容不变则连 setText 都不做。 */
+    private String lastSelfCheckText;
+    /** 本轮自检取到的 AppOps mode；UNKNOWN 表示没取到，诊断行仍按原路重查。 */
+    private int selfCheckAppOpsMode;
+    private static final int APPOPS_UNKNOWN = Integer.MIN_VALUE;
+    /** 版本号在同一个进程里不会变；取到后缓存，省掉每次自检的 PackageManager binder。 */
+    private static String sAppVersion;
     private static final long SELF_CHECK_GAP_MS = 3000L;
     private static final long SELF_CHECK_SLOW_MS = 60000L;
 
@@ -165,6 +172,8 @@ public final class Dashboard {
     /* 「车机恢复中」也是渲染输入：3 分钟窗口到期时，state/reason 可能一个字
        都没变，若它不进签名，卡片会一直挂着「等待车机连接」不撤。 */
     private boolean sRec;
+    /* 「铺满 / 等比」是画面尺寸行的渲染输入，同样必须进状态签名。 */
+    private boolean sFill;
 
     /* 已渲染的格式化结果，数值不变时不重新拼接/格式化 */
     private String renderedFps = "";
@@ -175,6 +184,9 @@ public final class Dashboard {
     private int renderedSizeKeyOw = -1;
     private int renderedSizeKeyOh = -1;
     private String renderedSizeKeyFit = "";
+    /* 「铺满 / 等比」也参与画面尺寸行的渲染，必须进缓存键，
+       否则用户在设置里切换后，数值一字未变时文案不会更新。 */
+    private boolean renderedSizeKeyFill;
 
     /* reason 大写缓存，避免每 600ms 重复 toUpperCase */
     private String upperReasonCache;
@@ -495,6 +507,10 @@ public final class Dashboard {
         scLp.topMargin = dp(10);
         rootPanel.addView(tvSelfCheck, scLp);
         renderSelfCheck();
+        /* build() 里这一次已完成全套跨进程查询并渲染。不记时刻的话，
+           attach() 紧接着的第一轮 refresh() 会立刻再跑一遍：冷启动首帧
+           重复 6~8 次 binder + 一次 setText。 */
+        lastSelfCheckAt = SystemClock.elapsedRealtime();
     }
 
     /**
@@ -508,6 +524,8 @@ public final class Dashboard {
         if (tvSelfCheck == null) {
             return;
         }
+        /* 本轮复用：usageAccess() 已查过一次 AppOps，诊断行不必再查第二遍。 */
+        selfCheckAppOpsMode = APPOPS_UNKNOWN;
         boolean nls = notificationAccess();
         boolean usage = usageAccess();
         boolean background = backgroundRunAllowed();
@@ -536,9 +554,15 @@ public final class Dashboard {
             appendSpan(sb, "\n" + selfCheckDiag(nls, usage, background), cMuted());
         }
         /* 必须直接 setText(CharSequence)：setTextIfChanged 走的是 String
-           比较，会把 span 丢掉。本方法本来就是低频（缺项 3 秒 / 全 ✓ 60 秒
-           / 点击），不需要那层节流。 */
-        tvSelfCheck.setText(sb);
+           比较，会把 span 丢掉。但仍要按内容去重——缺项时本方法 3 秒跑一次，
+           三项权限 / 版本号 / 耗时都没变时也走完整 setText(CharSequence)
+           会重新注册 8~10 个 span 并触发 checkForRelayout / invalidate。
+           内容相同就只保留上面的对象构造，不碰 TextView。 */
+        String text = sb.toString();
+        if (!text.equals(lastSelfCheckText)) {
+            tvSelfCheck.setText(sb);
+            lastSelfCheckText = text;
+        }
         if (stateChanged || tvSelfCheck.getBackground() == null) {
             int fill = allOk
                     ? (dark ? 0x14FFFFFF : 0x0A000000)
@@ -548,6 +572,10 @@ public final class Dashboard {
     }
 
     private String appVersion() {
+        String cached = sAppVersion;
+        if (cached != null) {
+            return cached;
+        }
         try {
             android.content.pm.PackageInfo pi = ctx.getPackageManager()
                     .getPackageInfo(ctx.getPackageName(), 0);
@@ -555,7 +583,10 @@ public final class Dashboard {
                「自检卡片」与「导出日志」对同一个包报出不同的数字。 */
             long code = android.os.Build.VERSION.SDK_INT >= 28
                     ? pi.getLongVersionCode() : pi.versionCode;
-            return pi.versionName + " (" + code + ")";
+            String v = pi.versionName + " (" + code + ")";
+            /* 只在成功时缓存：查询失败仍返回 "?"，下次自检还能重试。 */
+            sAppVersion = v;
+            return v;
         } catch (Throwable t) {
             return "?";
         }
@@ -612,14 +643,22 @@ public final class Dashboard {
         } catch (Throwable t) {
             d.append(" NLS=?");
         }
-        try {
-            android.app.AppOpsManager aom = (android.app.AppOpsManager)
-                    ctx.getSystemService(Context.APP_OPS_SERVICE);
-            d.append(" AppOps=").append(aom == null ? -1 : aom.checkOpNoThrow(
-                    android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
-                    android.os.Process.myUid(), ctx.getPackageName()));
-        } catch (Throwable t) {
-            d.append(" AppOps=?");
+        /* 同一轮自检里 usageAccess() 已用完全相同的参数查过 AppOps，
+           直接复用那次结果，省掉第二次 binder；取不到（异常 / 服务为空）
+           时仍走原来的独立查询与 " AppOps=?" 兜底，诊断文本逐字不变。 */
+        int cachedMode = selfCheckAppOpsMode;
+        if (cachedMode != APPOPS_UNKNOWN) {
+            d.append(" AppOps=").append(cachedMode);
+        } else {
+            try {
+                android.app.AppOpsManager aom = (android.app.AppOpsManager)
+                        ctx.getSystemService(Context.APP_OPS_SERVICE);
+                d.append(" AppOps=").append(aom == null ? -1 : aom.checkOpNoThrow(
+                        android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                        android.os.Process.myUid(), ctx.getPackageName()));
+            } catch (Throwable t) {
+                d.append(" AppOps=?");
+            }
         }
         d.append(" Battery=").append(background ? "yes" : "no");
         return d.toString();
@@ -658,10 +697,12 @@ public final class Dashboard {
             android.app.AppOpsManager aom = (android.app.AppOpsManager)
                     ctx.getSystemService(Context.APP_OPS_SERVICE);
             if (aom == null) {
+                selfCheckAppOpsMode = -1;
                 return false;
             }
             int mode = aom.checkOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
                     android.os.Process.myUid(), ctx.getPackageName());
+            selfCheckAppOpsMode = mode;
             if (mode == android.app.AppOpsManager.MODE_ALLOWED) {
                 return true;
             }
@@ -807,6 +848,8 @@ public final class Dashboard {
         /* 提前算「恢复中」并纳入渲染签名。render() 里会再算一次，结果一致，
            但只有放进 unchanged 判断，3 分钟窗口到期的那一帧才会重绘。 */
         boolean rec = !running && recovering();
+        /* 每轮读一次（内存 prefs 读），同时供签名与 render() 的画面尺寸行使用。 */
+        boolean fill = fillDisplay();
 
         /* 状态完全未变时跳过全部 UI 写入：连接稳定期间 CPU 占用接近 0 */
         boolean unchanged = running == sRunning
@@ -817,7 +860,8 @@ public final class Dashboard {
                 && w == sW && h == sH && ow == sOw && oh == sOh
                 && broken == sBroken
                 && state.equals(sState) && reason.equals(sReason)
-                && audio.equals(sAudio) && fit.equals(sFit);
+                && audio.equals(sAudio) && fit.equals(sFit)
+                && fill == sFill;
 
         if (!unchanged) {
             sRunning = running;
@@ -834,6 +878,7 @@ public final class Dashboard {
             sOh = oh;
             sBroken = broken;
             sRec = rec;
+            sFill = fill;
             render(running, stale ? "" : state, stale ? "" : reason,
                     audio, fit, fpsX100, fpsStale, w, h, ow, oh, broken);
         }
@@ -954,14 +999,15 @@ public final class Dashboard {
             String txt;
             if (w == renderedSizeKeyW && h == renderedSizeKeyH
                     && ow == renderedSizeKeyOw && oh == renderedSizeKeyOh
-                    && fit.equals(renderedSizeKeyFit)) {
+                    && fit.equals(renderedSizeKeyFit)
+                    && sFill == renderedSizeKeyFill) {
                 txt = renderedSize;
             } else {
                 StringBuilder sb = new StringBuilder(24);
                 sb.append(w).append('×').append(h);
                 if ("fitted".equals(fit) && ow > 0 && oh > 0) {
                     sb.append(" → ").append(ow).append('×').append(oh)
-                            .append(fillDisplay() ? " 铺满" : " 等比");
+                            .append(sFill ? " 铺满" : " 等比");
                 }
                 txt = sb.toString();
                 renderedSize = txt;
@@ -970,6 +1016,7 @@ public final class Dashboard {
                 renderedSizeKeyOw = ow;
                 renderedSizeKeyOh = oh;
                 renderedSizeKeyFit = fit;
+                renderedSizeKeyFill = sFill;
             }
             setMetric(tvSize, "画面", txt, COLOR_TX2);
         } else {
@@ -1043,7 +1090,9 @@ public final class Dashboard {
 
     /** reason 大写缓存：未变化时不再重复 toUpperCase */
     private String upperOf(String s) {
-        if (s == upperReasonSrc && upperReasonCache != null) {
+        /* 用内容相等而不是引用相等：prefs 返回的字符串不保证是同一个对象，
+           引用不命中就会每次 tick 都重新 toUpperCase 分配一份。 */
+        if (s.equals(upperReasonSrc) && upperReasonCache != null) {
             return upperReasonCache;
         }
         String u = s.toUpperCase(Locale.ROOT);

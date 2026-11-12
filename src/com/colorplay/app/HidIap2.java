@@ -5,7 +5,6 @@ import android.util.Log;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -112,6 +111,8 @@ public final class HidIap2 {
     private static final int MAX_LOG = 240;
     private static final int MAX_KEYS = 64;
     private static final int MAX_PER_MESSAGE = 3;
+    /** 每帧 hex() 都要用；静态查表替代 String.format，输出逐字一致。 */
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     private static final Object LOCK = new Object();
     private static final Map<String, Integer> sLogSeen =
@@ -140,7 +141,10 @@ public final class HidIap2 {
             return;
         }
         try {
-            bind(logger);
+            /* 绑定只服务 0x6802 帧的注入/日志，等确认是这类帧再做。
+               非 6802 的 /command（触摸、心跳）是高频路径，原来每次都白跑一次
+               volatile 读 + WeakReference.get()；首个 6802 帧到达时仍会在
+               onReport()/inject() 之前完成绑定，行为不变。 */
             if (!(command instanceof Map)) {
                 return;
             }
@@ -162,6 +166,7 @@ public final class HidIap2 {
             if (report == null) {
                 return;   // 不是 0x6802，或帧结构不合法
             }
+            bind(logger);
             onReport(report);
         } catch (Throwable t) {
             Log.w(TAG, "onCommand failed " + t.getClass().getSimpleName());
@@ -271,25 +276,44 @@ public final class HidIap2 {
         }
         String key = "REPORT m=" + Integer.toHexString(mask)
                 + " f=" + Integer.toHexString(fresh);
-        String body = PREFIX + "REPORT mask=0x" + Integer.toHexString(mask)
+        /* 惰性构造：被限流丢弃的帧（长按重复帧 / 5 秒桶超额）原本也会拼完整
+           240 字符正文并逐字节跑 hex()，现在先记账、通过后才拼。限流键、
+           记账次数、输出文本与截断规则与旧实现逐字一致。 */
+        if (injected > 0) {
+            /* 真的注入了按键：每次都记。旧实现用「未截断的完整行」当去重键
+               （含逐帧计数，几乎不会重复），这里保持同一个键与同一份记账，
+               否则同一按键连按 10 次只会留下 3 条。 */
+            String body = reportBody(mask, fresh, report, injected, failed,
+                    frames, totalInjected);
+            if (allow(body)) {
+                emit(body);
+            }
+        } else if (failed > 0) {
+            /* 解出来了但注入失败：5 秒时间桶，最多 3 条/桶。 */
+            if (allow(key + " t=" + (now / 5000L))) {
+                emit(reportBody(mask, fresh, report, injected, failed,
+                        frames, totalInjected));
+            }
+        } else {
+            /* 长按期间车机重复发同一份位图（无新按键）：按 mask 限流。 */
+            if (allow(key)) {
+                emit(reportBody(mask, fresh, report, injected, failed,
+                        frames, totalInjected));
+            }
+        }
+    }
+
+    /** 诊断行正文；只在限流通过后构造。文本与旧实现逐字一致。 */
+    private static String reportBody(int mask, int fresh, byte[] report,
+                                     int injected, int failed, int frames,
+                                     int totalInjected) {
+        return PREFIX + "REPORT mask=0x" + Integer.toHexString(mask)
                 + " fresh=0x" + Integer.toHexString(fresh)
                 + " report=" + hex(report)
                 + " injected=" + injected + " failed=" + failed
                 + (failed != 0 ? " note=will-retry-next-frame" : " note=ok")
                 + " frames=" + frames
                 + " total_injected=" + totalInjected;
-        if (injected > 0) {
-            /* 真的注入了按键：每次都记，不做限流。否则同一按键连按 10 次只会留下
-               3 条，真车判读时会被误当成「车机没发」。 */
-            log(body);
-        } else if (failed > 0) {
-            /* 解出来了但注入失败：用 5 秒时间桶限流，最多 3 条/桶。既不丢第一次
-               失败，也不会在车机高频重发时刷屏。 */
-            log(key + " t=" + (now / 5000L), body);
-        } else {
-            /* 长按期间车机重复发同一份位图（无新按键）：按 mask 限流，最多 3 条。 */
-            log(key, body);
-        }
     }
 
     /**
@@ -388,29 +412,33 @@ public final class HidIap2 {
         }
     }
 
-    /** 按内容限流：同一 key 最多 3 条，长按重复帧不会刷屏。 */
-    private static void log(String line) {
-        log(line, line);
-    }
-
     /**
-     * @param key  去重键（必须稳定，不要把逐帧变化的计数放进去）
-     * @param line 实际输出内容
+     * 只做去重记账，不碰输出字符串。与旧 {@code log(key, line)} 的限流分支
+     * 完全一致（超限时直接返回、不消费额度；其余按 1/2/3 累加）。
      */
-    private static void log(String key, String line) {
+    private static boolean allow(String key) {
         try {
-            if (line.length() > MAX_LOG) {
-                line = line.substring(0, MAX_LOG);
-            }
             synchronized (sLogSeen) {
                 if (sLogSeen.size() >= MAX_KEYS) {
                     sLogSeen.clear();
                 }
                 Integer n = sLogSeen.get(key);
                 if (n != null && n.intValue() >= MAX_PER_MESSAGE) {
-                    return;
+                    return false;
                 }
                 sLogSeen.put(key, Integer.valueOf(n == null ? 1 : n.intValue() + 1));
+                return true;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 限流通过后才调用：截断 + Logcat + App 导出日志，与旧实现同一路径。 */
+    private static void emit(String line) {
+        try {
+            if (line.length() > MAX_LOG) {
+                line = line.substring(0, MAX_LOG);
             }
             Log.i(TAG, line);
             Binding b = sBinding;
@@ -423,11 +451,13 @@ public final class HidIap2 {
     }
 
     private static String hex(byte[] b) {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(24);
         int n = Math.min(b.length, 8);
         for (int i = 0; i < n; i++) {
-            sb.append(String.format(Locale.ROOT, "%02x",
-                    Integer.valueOf(b[i] & 0xff)));
+            int v = b[i] & 0xff;
+            /* 与 String.format(Locale.ROOT, "%02x", v) 对 0..255 逐字一致，
+               但省掉每字节的 Formatter / 格式串解析 / Integer 装箱。 */
+            sb.append(HEX_DIGITS[v >>> 4]).append(HEX_DIGITS[v & 0x0f]);
         }
         if (b.length > n) {
             sb.append("...(").append(b.length).append(')');

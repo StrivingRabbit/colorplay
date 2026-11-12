@@ -383,6 +383,13 @@ public final class AutoConnectMode {
         try {
             SharedPreferences p = prefs(a);
             boolean auto = p.getBoolean(KEY_AUTO, false);
+            /* 开关关着、且 boot 自证行 5 秒内已打过时，下面这组输入只服务
+               boot 行与自动连接，而两者都不会发生。提前返回，省掉 onResume
+               反复触发时的一串 ConnectivityManager binder 和反射。
+               日志内容与连接决策不变：bootTrace 本来就会被节流跳过。 */
+            if (!auto && !bootTraceDue()) {
+                return;
+            }
             String addr = p.getString(KEY_ADDR, null);
             boolean hasAddr = addr != null && addr.length() > 0;
             boolean consent = consentAccepted(a);
@@ -987,6 +994,9 @@ public final class AutoConnectMode {
             cancelGuard(c, "no-target");
             return;
         }
+        /* 本轮共用同一个 prefs 句柄：KEY_AUTO / KEY_MODE 原来各取一次，
+           getSharedPreferences 每次都要走一遍带锁的缓存查找。 */
+        SharedPreferences p = prefs(c);
         long now = SystemClock.elapsedRealtime();
         long age = now - startAt;
         if (age > GUARD_WINDOW_MS) {
@@ -1009,7 +1019,7 @@ public final class AutoConnectMode {
         }
         /* 守护只服务于「自动连接」：用户关掉总开关就收手。
            手动重连走 Dashboard 自己的节奏，不依赖这里。 */
-        if (!prefs(c).getBoolean(KEY_AUTO, false)) {
+        if (!p.getBoolean(KEY_AUTO, false)) {
             cancelGuard(c, "auto-off");
             return;
         }
@@ -1074,7 +1084,7 @@ public final class AutoConnectMode {
             GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
             return;
         }
-        boolean wifiMode = prefs(c).getBoolean(KEY_MODE, false);
+        boolean wifiMode = p.getBoolean(KEY_MODE, false);
         long handle = wifiMode ? currentWifiHandle(c) : 0L;
         /* enforceGap=false：守护本身就是节流（退避 2~30 秒），再吃 8 秒窗口会被自己挡掉。 */
         boolean sent = start(c, addr, handle, "guard-" + (tries + 1), false, NO_TOKEN);
@@ -1170,6 +1180,15 @@ public final class AutoConnectMode {
         }
     }
 
+    /** 只判断「这一次该不该打 boot 行」，不推进时间戳；与 {@link #bootTrace} 共用，
+     *  避免 autoConnect() 的提前返回与这里的节流分裂成两套标准。 */
+    private static boolean bootTraceDue() {
+        long now = SystemClock.elapsedRealtime();
+        /* 用「是否打过」标志而不是「时间戳是否 0」：{@code elapsedRealtime()} 是
+           开机后毫秒数，开机后 5 秒内打开 App 时 now 本身就小于间隔，会漏掉首行。*/
+        return !sBootTraced || now - sLastBootTrace >= BOOT_TRACE_GAP_MS;
+    }
+
     /**
      * 每次 App 启动（{@code z0()} 会反复调）打一行自证日志，5 秒内只打一次。
      *
@@ -1180,9 +1199,7 @@ public final class AutoConnectMode {
                                   boolean hasAddr, boolean consent, boolean running,
                                   long handle) {
         long now = SystemClock.elapsedRealtime();
-        /* 用「是否打过」标志而不是「时间戳是否 0」：{@code elapsedRealtime()} 是
-           开机后毫秒数，开机后 5 秒内打开 App 时 now 本身就小于间隔，会漏掉首行。*/
-        if (sBootTraced && now - sLastBootTrace < BOOT_TRACE_GAP_MS) {
+        if (!bootTraceDue()) {
             return;
         }
         sBootTraced = true;

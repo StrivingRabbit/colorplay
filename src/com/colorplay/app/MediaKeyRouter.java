@@ -52,6 +52,13 @@ public final class MediaKeyRouter {
     private static final Object LOCK = new Object();
 
     private static volatile Context sCtx;
+    /* 三个不可变/单例对象只在 setContext 首次调用时解析一次。按键路径原来每次
+       都要走 getSystemService + new ComponentName；这里缓存的只是系统服务的
+       句柄与组件名，不缓存任何「判定结果」（前台包 / 活跃会话 / 就绪状态
+       必须每次实时查，否则按键会投递给错误的目标）。 */
+    private static volatile UsageStatsManager sUsageStats;
+    private static volatile MediaSessionManager sMediaSessions;
+    private static volatile ComponentName sListenerComponent;
     private static volatile String sLastDiagKey = "";
     private static volatile long sLastDiagAt;
     private static volatile boolean sListenerConnected;
@@ -71,7 +78,24 @@ public final class MediaKeyRouter {
             return;
         }
         try {
-            sCtx = c.getApplicationContext();
+            Context app = c.getApplicationContext();
+            /* 先发布 sCtx，保持原有语义：即使下面某个服务解析失败，
+               route() 仍会按原路径自己 getSystemService() 回退。 */
+            sCtx = app;
+            try {
+                sUsageStats = (UsageStatsManager)
+                        app.getSystemService(Context.USAGE_STATS_SERVICE);
+            } catch (Throwable ignored) {
+            }
+            try {
+                sMediaSessions = (MediaSessionManager)
+                        app.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            } catch (Throwable ignored) {
+            }
+            try {
+                sListenerComponent = new ComponentName(app, MediaKeyListener.class);
+            } catch (Throwable ignored) {
+            }
         } catch (Throwable t) {
             Log.w(TAG, "setContext failed " + t.getClass().getSimpleName());
         }
@@ -169,8 +193,10 @@ public final class MediaKeyRouter {
      * 返回 null，调用方退化成系统默认路由。</p>
      */
     private static String foregroundPackage(Context ctx) {
-        UsageStatsManager usm =
-                (UsageStatsManager) ctx.getSystemService(Context.USAGE_STATS_SERVICE);
+        UsageStatsManager usm = sUsageStats;
+        if (usm == null) {
+            usm = (UsageStatsManager) ctx.getSystemService(Context.USAGE_STATS_SERVICE);
+        }
         if (usm == null) {
             return null;
         }
@@ -209,13 +235,19 @@ public final class MediaKeyRouter {
      * {@link SecurityException}；这里吞掉并返回 null，让调用方降级。
      */
     private static List<MediaController> sessions(Context ctx) {
-        MediaSessionManager msm =
-                (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+        MediaSessionManager msm = sMediaSessions;
+        if (msm == null) {
+            msm = (MediaSessionManager)
+                    ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+        }
         if (msm == null) {
             return null;
         }
         try {
-            ComponentName cn = new ComponentName(ctx, MediaKeyListener.class);
+            ComponentName cn = sListenerComponent;
+            if (cn == null) {
+                cn = new ComponentName(ctx, MediaKeyListener.class);
+            }
             return msm.getActiveSessions(cn);
         } catch (SecurityException se) {
             return null;

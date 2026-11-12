@@ -21,14 +21,15 @@
 版本：1.0.4-beta.14（versionCode 1000414）
 更新日期：2026-11-12
 基线：**1.0.4-beta.13**
-性质：**交付后五轮 Review + 模拟器逻辑验证；连接策略不变**
+性质：**交付后五轮 Review + 模拟器逻辑验证 + 四轮性能专项 Review；连接策略不变**
 
 beta.13 已装到手机，故新开版本号，不在 `1000413` 上覆盖第二个内容不同的包。
 本版**不改**手点 25 秒 / 自动 8 分钟、守护窗口、车机恢复窗口这些已验证的策略。
 
 > **补修说明（2026-11-12）**：beta.14 交付后**未装到手机**，所以下面「第五轮」
-> 的修复按约定并回同一个 `versionCode 1000414` 重建，没有新开 beta.15；
-> 版本说明的基线仍是 beta.13。手里若已有早先那份 beta.14 包，请覆盖重装。
+> 以及追加的「第六轮～第九轮 · 性能专项」的修复都按约定并回同一个
+> `versionCode 1000414` 重建，没有新开 beta.15；版本说明的基线仍是 beta.13。
+> 手里若已有早先那份 beta.14 包，请覆盖重装。
 
 ## 第一轮 · 状态机与判定正确性
 
@@ -117,6 +118,67 @@ beta.13 已装到手机，故新开版本号，不在 `1000413` 上覆盖第二�
 | 七段阶段条 | 标签允许换行，窄屏/大字体下某列变两行把整排拉歪 | 单行 + 尾部省略号 |
 
 连接策略与所有耗时参数一律未动。
+
+## 第六轮～第九轮 · 性能专项（4 轮 Review，2026-11-12 追加）
+
+> 仍是同一个 `versionCode 1000414` 的重建。本轮**只改 classes2.dex 内的
+> Java 补丁**，没有动任何 smali、版本号、清单或连接参数；对外行为、日志
+> 文本、判定结果、输出时机逐项保持不变。
+
+### 热点定位（先排除伪命题）
+
+`Dashboard.refresh()` 每 800ms 读的十几个 SharedPreferences 值都是**已加载进
+内存的同步 Map 读，不是磁盘 I/O**；`apply()` 只发生在事件里。真正的开销集中在
+四条热路径 —— **每行日志、每个 /command、每次按键、每 800ms tick** 上重复做的
+字符串构造、跨进程查询与反射查找。四轮按这四条切。
+
+### 第 6 轮 · 每行日志 / 诊断帧
+
+| # | 改动 | 为什么省 | 等价性 |
+|---|---|---|---|
+| 29 | `SessionGuard.isDiagnosticEcho()` 的 13 次 `startsWith` 改成按首字母 `H/M/S/C/D/A` 分派 | 每行日志从最多 13 次前缀比较降到最多 4 次；绝大多数原生日志一次 `charAt` 就退出 | 20032 条用例（全部前缀、前缀截断、2 万随机串）比对旧/新结果，0 不一致 |
+| 30 | `HidIap2` 诊断正文改为**限流通过后**才构造；`hex()` 由逐字节 `String.format("%02x")` 改静态字符查表 | 长按重复帧 / 5 秒桶超额的帧原本也要拼 240 字符正文并跑 8 次 Formatter；现在被丢弃的帧只拼一个短 key | 500 轮 × 200 帧随机流比对输出文本与去重账本，完全一致；`%02x` 与查表对 0..255 逐字一致 |
+| 31 | `HidIap2.onCommand()` 的 `bind(logger)` 挪到确认是 0x6802 帧之后 | 触摸 / 心跳等非 6802 的 /command 不再白跑 volatile 读与弱引用解引用 | 首个 6802 帧仍在 `onReport()/inject()` 之前完成绑定 |
+| 32 | `HidDiag.hex()` 用静态 `HEX_DIGITS`；`command()` 的 `bind()` 挪到 `instanceof Map` 之后 | 省每条 /command 的 `char[16]` 分配；非 Map 请求不再绑定 | 输出文本不变 |
+
+### 第 7 轮 · 每次按键 / 每 800ms
+
+| # | 改动 | 为什么省 | 等价性 |
+|---|---|---|---|
+| 33 | `MediaKeyRouter` 在 `setContext()` 一次性缓存 `UsageStatsManager` / `MediaSessionManager` / `ComponentName` | 每次按键省 2 次 `getSystemService` + 1 次 `new ComponentName` | **只缓存句柄，不缓存判定结果**；缓存缺失时仍走原 `getSystemService` / `new ComponentName` 路径，前台包与活跃会话仍每次实时查 |
+| 34 | `CarPlusAuto.tick()` 每 800ms 拼 10 段 `state` 字符串再 `equals`，改成直接比较 5 个布尔输入 | 状态不变的绝大多数 tick 不再分配 StringBuilder + String | 1024 组布尔对穷举比对「字符串 equals」与「布尔比较」，结果完全一致；首轮仍必定输出一行 |
+| 35 | `CarCompanionDeviceService.alreadyConnected()` 缓存 `L1()` 的 `Method`，失败带 5 秒退避 | 每次设备出现事件不再 `Class.forName` + `getMethod` | 判定结果与「查不到时返回 false」不变；退避失败时清空 method，与全工程同一套做法 |
+
+### 第 8 轮 · 首页刷新路径
+
+| # | 改动 | 为什么省 | 等价性 |
+|---|---|---|---|
+| 36 | `renderSelfCheck()` 加内容签名，内容未变就不 `setText(CharSequence)` | 缺项时每 3 秒一次的自检原本无条件重注册 8~10 个 span 并触发 `checkForRelayout` / `invalidate` | 签名取自完整渲染文本（含诊断行与耗时行）；点击卡片 / 权限变化 / 耗时变化仍会刷新 |
+| 37 | `appVersion()` 成功结果进程内缓存 | 省每次自检一次 `PackageManager.getPackageInfo` binder | 只在成功时缓存；失败仍返回 `?` 且下次重试 |
+| 38 | `selfCheckDiag()` 复用同轮 `usageAccess()` 已查到的 AppOps mode | 省一次 `AppOpsManager.checkOpNoThrow` binder | 同轮同参数；取不到时仍走原来的独立查询与 `AppOps=?` 兜底，诊断文本逐字不变 |
+| 39 | `build()` 渲染自检后记 `lastSelfCheckAt` | 冷启动首帧不再连做两轮全套跨进程查询 | `attach()` 的第一轮 `refresh()` 原本会立刻重跑一遍，内容完全相同 |
+| 40 | `upperOf()` 的引用比较改内容比较 | prefs 不保证返回同一个 String 对象，引用不命中会每 tick 重新 `toUpperCase` | 大写结果相同 |
+| 41 | 把 `fill_display` 纳入渲染签名与画面尺寸缓存键 | **非性能项**：切换「铺满 / 等比」时数值一字未变，原本既不触发 `render()`、又命中旧尺寸缓存，文案不刷新 | 只补一个渲染输入，不碰任何连接逻辑 |
+
+### 第 9 轮 · 连接守护与全局复核
+
+| # | 改动 | 为什么省 | 等价性 |
+|---|---|---|---|
+| 42 | 新增 `bootTraceDue()`，`autoConnect()` 在「自动连接关着 + boot 行被 5 秒节流」时提前返回 | 关掉自动连接后，onResume 不再为每个输入跑一串 `ConnectivityManager.getNetworkCapabilities` binder 和反射 | 那组输入只服务 boot 行与自动连接，两者本都不会发生；日志内容与决策不变 |
+| 43 | `guardTick()` 复用同一个 `SharedPreferences` 句柄读 `KEY_AUTO` / `KEY_MODE` | 每轮守护省一次带锁的 prefs 句柄查找 | 纯句柄复用，读取内容不变 |
+| 44 | 全局复核 | 8 个 Java 文件、无 smali / 版本号 / 清单变更；所有 public 方法签名未变，smali 调用点不受影响 | 全量 `javac --release 17` 通过；4 项等价性脚本全部 PASS |
+
+### 明确不做（有行为风险，不属性能优化）
+
+- **`c0.g` 每行日志 `open/close` 文件、内层 `monitor-enter` 与外层
+  `declared-synchronized` 重入**：它是导出日志的唯一通道，改同步结构 /
+  寄存器会碰落盘时序，风险远大于每行省几个对象的收益。
+- **`HidDiag.flatten()` 在限流判定之前**：限流 key 由完整内容算得，前置会
+  把不同 /command 误判成同一条（漏日志）或反之（刷屏）。
+- **缓存 `getActiveSessions()` / 前台包 / `isReady()` 的结果**、**缓存
+  SharedPreferences 状态快照**：都会改变按键投递目标或界面漏刷状态变化。
+- **`HidDiag.ENABLED` 当前为 `true`**：每个 /command 做全量 `flatten()` 是
+  目前最大的单点开销，但关掉会改变诊断日志输出，属功能变更，需单独决定。
 
 ## 判读
 

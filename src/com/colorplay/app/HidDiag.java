@@ -43,6 +43,8 @@ public final class HidDiag {
     private static final int MAX_HEX_BYTES = 160;
     private static final int MAX_ENTRIES = 40;
     private static final int MAX_SCALAR = 200;
+    /** hex() 在每条含 byte[] 的 /command 上都会用；改静态查表，省掉每次 char[16] 分配。 */
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
     /** 内容完全相同的日志最多打印几次：心跳被压住，不同的按键内容始终能打出来。 */
     private static final int MAX_PER_MESSAGE = 3;
     private static final int MAX_KEYS = 512;
@@ -107,10 +109,13 @@ public final class HidDiag {
             return;
         }
         try {
-            bind(logger);
+            /* 非 Map 的请求本来就不会产出任何诊断，先判类型再做绑定：
+               省掉高频非 /command 路径上的一次 volatile 读与引用比较。
+               写日志前一定会走到下面这行 bind()，绑定时机不影响输出。 */
             if (!(obj instanceof Map)) {
                 return;
             }
+            bind(logger);
             Map<?, ?> cmd = (Map<?, ?>) obj;
             String type = String.valueOf(cmd.get("type"));
             // 整张 Map 可能被 MAX_LOG 截断。uuid / hidReport 才是本次诊断的目标数据，
@@ -197,11 +202,10 @@ public final class HidDiag {
             return "null";
         }
         int n = Math.min(b.length, MAX_HEX_BYTES);
-        char[] digits = "0123456789abcdef".toCharArray();
         StringBuilder sb = new StringBuilder(n * 2 + 24);
         for (int i = 0; i < n; i++) {
             int v = b[i] & 0xff;
-            sb.append(digits[v >>> 4]).append(digits[v & 0x0f]);
+            sb.append(HEX_DIGITS[v >>> 4]).append(HEX_DIGITS[v & 0x0f]);
         }
         if (b.length > n) {
             sb.append("...(total=").append(b.length).append(")");

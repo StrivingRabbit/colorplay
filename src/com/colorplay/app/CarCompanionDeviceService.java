@@ -36,6 +36,13 @@ public final class CarCompanionDeviceService extends CompanionDeviceService {
     private static final long THROTTLE_MS = 15000L;
     private static volatile long sLastTriggerAt = 0L;
 
+    /* L1() 的反射结果只需查一次；与其它补丁类一致，失败带 5 秒退避重试，
+       避免「类暂时没加载」把判定永久钉死。 */
+    private static final long L1_RETRY_MS = 5000L;
+    private static volatile java.lang.reflect.Method sL1Method;
+    private static volatile boolean sL1LookupDone;
+    private static volatile long sL1RetryAt;
+
     @Override
     public void onDeviceAppeared(AssociationInfo info) {
         handleAppeared(macOf(info));
@@ -117,12 +124,25 @@ public final class CarCompanionDeviceService extends CompanionDeviceService {
      * 保持一致，避免重复启动。
      */
     private boolean alreadyConnected() {
+        long now = SystemClock.elapsedRealtime();
+        if (sL1LookupDone && sL1Method == null && now - sL1RetryAt < L1_RETRY_MS) {
+            /* 与旧实现同样返回 false，只是不再每次都重抛一次反射异常。 */
+            return false;
+        }
         try {
-            Class<?> c = Class.forName(SERVICE_CLS);
-            java.lang.reflect.Method m = c.getMethod("L1");
+            java.lang.reflect.Method m = sL1Method;
+            if (m == null) {
+                m = Class.forName(SERVICE_CLS).getMethod("L1");
+                sL1Method = m;
+                sL1LookupDone = true;
+            }
             Object r = m.invoke(null);
             return r instanceof Boolean && ((Boolean) r).booleanValue();
         } catch (Throwable t) {
+            /* 清空 method 才能让上面的退避生效（invoke 抛异常时 m 非空）。 */
+            sL1Method = null;
+            sL1LookupDone = true;
+            sL1RetryAt = now;
             return false;
         }
     }
