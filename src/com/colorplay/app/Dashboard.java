@@ -491,6 +491,7 @@ public final class Dashboard {
         lastSelfCheckAllOk = allOk;
         if (!allOk) {
             sb.append('\n').append("缺的项请到系统设置里打开：缺失不会报错，只会静默失效");
+            sb.append('\n').append(selfCheckDiag(nls, usage, background));
         }
         setTextIfChanged(tvSelfCheck, sb.toString());
         int want = allOk ? cMuted() : COLOR_WARN;
@@ -504,7 +505,11 @@ public final class Dashboard {
         try {
             android.content.pm.PackageInfo pi = ctx.getPackageManager()
                     .getPackageInfo(ctx.getPackageName(), 0);
-            return pi.versionName + " (" + pi.versionCode + ")";
+            /* 与 AutoConnectMode.bootTrace() 用同一个 long 版本号，别让
+               「自检卡片」与「导出日志」对同一个包报出不同的数字。 */
+            long code = android.os.Build.VERSION.SDK_INT >= 28
+                    ? pi.getLongVersionCode() : pi.versionCode;
+            return pi.versionName + " (" + code + ")";
         } catch (Throwable t) {
             return "?";
         }
@@ -512,6 +517,41 @@ public final class Dashboard {
 
     private static String mark(boolean ok) {
         return ok ? "✓" : "✗";
+    }
+
+    /**
+     * 三项里有 ✗ 时把「系统实际返回了什么」摆出来。
+     *
+     * <p>用户上一版反馈「通知、访问、后台都给了，首页还是三个叉」，光看 ✓/✗
+     * 分不清是没授权、ROM 判定口径不同、还是组件名对不上。这一行让一张截图
+     * 就能定位：{@code api=} 是三个 API 的结论，{@code NLS=} 是系统
+     * {@code enabled_notification_listeners} 里有没有本包，{@code AppOps=}
+     * 是 mode 原值（0=ALLOWED / 3=DEFAULT / 2=IGNORED）。</p>
+     */
+    private String selfCheckDiag(boolean nls, boolean usage, boolean background) {
+        StringBuilder d = new StringBuilder(96);
+        d.append("诊断 api=").append(nls ? "N" : "-")
+                .append(usage ? "U" : "-")
+                .append(background ? "B" : "-");
+        try {
+            String flat = android.provider.Settings.Secure.getString(
+                    ctx.getContentResolver(), "enabled_notification_listeners");
+            d.append(" NLS=").append(flat != null && flat.contains(ctx.getPackageName())
+                    ? "pkg" : "none");
+        } catch (Throwable t) {
+            d.append(" NLS=?");
+        }
+        try {
+            android.app.AppOpsManager aom = (android.app.AppOpsManager)
+                    ctx.getSystemService(Context.APP_OPS_SERVICE);
+            d.append(" AppOps=").append(aom == null ? -1 : aom.checkOpNoThrow(
+                    android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    android.os.Process.myUid(), ctx.getPackageName()));
+        } catch (Throwable t) {
+            d.append(" AppOps=?");
+        }
+        d.append(" Battery=").append(background ? "yes" : "no");
+        return d.toString();
     }
 
     /** 通知使用权：精确检查 manifest 中声明的 MediaKeyListener 组件。 */
@@ -551,7 +591,30 @@ public final class Dashboard {
             }
             int mode = aom.checkOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
                     android.os.Process.myUid(), ctx.getPackageName());
-            return mode == android.app.AppOpsManager.MODE_ALLOWED;
+            if (mode == android.app.AppOpsManager.MODE_ALLOWED) {
+                return true;
+            }
+            /* ColorOS 等 ROM 打开「使用情况访问」后，AppOps 可能仍返回
+               MODE_DEFAULT，单看 mode 会把已授权显示成 ✗。只做「肯定证据」的
+               兜底：能查到 UsageStats 记录就说明确实有权限；查不到不作否定，
+               仍按 AppOps 结果显示 ✗，绝不把没授权说成已授权。 */
+            try {
+                android.app.usage.UsageStatsManager usm =
+                        (android.app.usage.UsageStatsManager)
+                                ctx.getSystemService(Context.USAGE_STATS_SERVICE);
+                if (usm != null) {
+                    long now = System.currentTimeMillis();
+                    java.util.List<android.app.usage.UsageStats> stats = usm.queryUsageStats(
+                            android.app.usage.UsageStatsManager.INTERVAL_DAILY,
+                            now - 3600000L, now);
+                    if (stats != null && !stats.isEmpty()) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+                /* 兜底不可用就按 AppOps 结果，不影响主流程 */
+            }
+            return false;
         } catch (Throwable t) {
             return false;
         }
@@ -655,7 +718,16 @@ public final class Dashboard {
                 if (uiStop.getLong(KEY_STOP_AT, 0L) != 0L) {
                     uiStop.edit().remove(KEY_STOP_AT).apply();
                 }
-            } else if (!stale && uiStop.getLong(KEY_STOP_AT, 0L) == 0L && isUserStop(reason)) {
+            } else if (!stale
+                    && !AutoConnectMode.userTakeoverWithin(USER_TAKEOVER_GUARD_MS)
+                    && uiStop.getLong(KEY_STOP_AT, 0L) == 0L
+                    && isUserStop(reason)) {
+                /* 用户点「重新连接」时会由 cancelGuard(dashboard-manual) 清掉
+                   last_stop_at，但 wireless-session-status 里的
+                   reason="Stopped by user" 要等服务真正起来才被改写。中间这几轮
+                   refresh 若照常记账，会立刻把刚清掉的时刻写成 now —— 面板又显示
+                   「车机恢复中，已等 0 秒」，autoReconnectTick 被 recovering() 挡
+                   3 分钟，用户刚做的接管被自己的界面撤销。 */
                 uiStop.edit().putLong(KEY_STOP_AT, System.currentTimeMillis()).apply();
             }
         }
@@ -703,10 +775,14 @@ public final class Dashboard {
     }
 
     /** 「车机恢复中」的窗口：实测手动断开后固定 60~80 秒才连回来。
-     *  <b>与 {@code AutoConnectMode.RECOVERY_QUIET_MS} 必须同值</b>：
-     *  一个管界面提示与界面驱动重连，一个管后台守护补发，任一侧单独改动都会
-     *  出现「面板说在等、后台却在猛发 START」的分裂。 */
-    private static final long RECOVERY_WINDOW_MS = 180000L;
+     *  <b>直接引用后台守护的同一个常量</b>：一个管界面提示与界面驱动重连，
+     *  一个管后台守护补发，任一侧单独改动都会出现「面板说在等、后台却在猛发
+     *  START」的分裂。beta.14 之前这里是另一份 180000，只靠注释互相点名。 */
+    private static final long RECOVERY_WINDOW_MS = AutoConnectMode.RECOVERY_QUIET_MS;
+    /** 用户手动接管后，界面跳过「断开时刻」记账的短窗口：覆盖服务起来前
+     *  状态文件仍残留 {@code "Stopped by user"} 的那几秒即可。刻意取得短，
+     *  否则用户在这段里真的再点一次断开也会被跳过。 */
+    private static final long USER_TAKEOVER_GUARD_MS = 12000L;
 
     /** 距离上次会话结束已等待的毫秒数；不在恢复窗口内返回 -1。 */
     private long recoveryWaitedMs() {

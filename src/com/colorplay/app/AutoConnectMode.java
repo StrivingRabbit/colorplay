@@ -79,7 +79,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 没连上就补发；窗口 8 分钟、补发上限 20 次
  * （1.0.4-beta.10 时是「4 秒间隔 / 45 秒窗口 / 10 次」，真机日志
  * {@code guard stop reason=window elapsed age=46018ms} 证明那个窗口太短，
- * 原生 recovery 还在跑第 2、3 轮它就退了）。</p>
+ * 原生 recovery 还在跑第 2、3 轮它就退了）。
+ * 「查看」不等于「补发」：连好了、探测不到状态、车机冷启动静默期、自节流、
+ * 用户否决期都只等待，详见 {@link #startGuard} 的完整分支表。</p>
  *
  * <p>与 {@code Dashboard} 的分工必须明确，否则两边会互相打断：
  * <ul>
@@ -131,7 +133,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.13";
+    public static final String BUILD_REV = "1.0.4-beta.14";
 
     private static final String TAG = "AutoConnectMode";
 
@@ -140,6 +142,8 @@ public final class AutoConnectMode {
     private static final String KEY_ADDR = "selected_address";
     /** 本类新增的唯一持久化键：上次手动连接是否走「当前 WLAN 直连」。 */
     private static final String KEY_MODE = "auto_connect_current_wifi";
+    /** 最近一次「用户手动接管」的墙钟时刻；进程被回收后 {@link #firstHitDelayMs()} 靠它兜底。 */
+    private static final String KEY_MANUAL_AT = "last_manual_at";
 
     private static final String ACTION_START = "com.colorplay.app.WIRELESS_START";
     private static final String SERVICE_CLS = "com.colorplay.app.WirelessCarPlayService";
@@ -230,6 +234,12 @@ public final class AutoConnectMode {
     /** 反射缓存：{@code c0.g(Context,String)} 把诊断写进 App 导出日志。 */
     private static volatile Method sLogMethod;
     private static volatile boolean sLogLookupDone;
+    /** 导出日志通道查找失败后隔 {@link #LOG_RETRY_MS} 再试；见 {@link #log} 的说明。 */
+    private static volatile long sLogRetryAt;
+    private static final long LOG_RETRY_MS = 5000L;
+
+    /** Application Context：只用于让无参的 {@link #firstHitDelayMs()} 能读 prefs。 */
+    private static volatile Context sAppContext;
     /** 反射缓存：{@code WirelessCarPlayService.L1()}（服务在跑）。 */
     private static volatile Method sL1Method;
     private static volatile boolean sL1LookupDone;
@@ -542,8 +552,8 @@ public final class AutoConnectMode {
      *                   在锁内校验，和 {@code remember()} 的自增互斥，避免
      *                   「用户手动点连接」与「等 WLAN 的线程」同时发 START
      */
-    private static void start(Context c, String addr, long handle, String reason,
-                              boolean enforceGap, int token) {
+    private static boolean start(Context c, String addr, long handle, String reason,
+                                 boolean enforceGap, int token) {
         String outcome = "unknown";
         Intent it = null;
         /* 两件「锁外该做的事」提前做掉：
@@ -632,15 +642,21 @@ public final class AutoConnectMode {
            不再指望界面的下一次 onResume。
            被节流 / 被「会话在收尾」挡掉同样要挂——那两种情况下什么都没发出去，
            不挂守护就等于永久放弃。
-           {@code skipped-unknown} 是唯一不挂的：会话状态都探测不到，守护每轮
-           也只会得到同一个 UNKNOWN（它自己不补发），挂上去只是白跑 8 分钟；
-           交给下一次 onResume 重试更简单，日志里有一行 {@code skipped-unknown}
-           能直接看出是反射坏了。 */
+           {@code skipped-unknown} 也必须挂：beta.11 曾把它排除，理由是「交给下一次
+           onResume 重试」，但 {@code autoConnect()} 只在 onCreate/onResume 跑，用户
+           停在首页不动就再也不会触发 —— 反射一坏，这次自动连接就永久没下文。
+           挂上后守护在 LINK_UNKNOWN 分支本来就只等待、不补发，反射恢复会自然接手，
+           代价只是几行 {@code guard tick state=link-unknown}。 */
         if ("started".equals(outcome)
                 || "skipped-throttled".equals(outcome)
-                || "skipped-running".equals(outcome)) {
+                || "skipped-running".equals(outcome)
+                || "skipped-unknown".equals(outcome)) {
             startGuard(c, addr, reason);
         }
+        /* 返回「是否真的发出了 START」：守护据此决定要不要消耗一次补发额度。
+           被节流 / 已在跑 / 探测不到时不算，否则 {@code guard retry n=} 是虚报，
+           盲发上限也会按虚数提前收手。其它调用点忽略返回值即可。 */
+        return "started".equals(outcome);
     }
 
     /**
@@ -662,18 +678,12 @@ public final class AutoConnectMode {
     /* ===================== 连接守护 ===================== */
 
     /**
-     * 挂守护的简写，reason 固定 {@code receiver}。
+     * 由调用方给出自己的 reason（伴侣唤醒与开机广播要能分开看）。
      *
-     * <p>当前没有调用点：{@code AutoConnectReceiver} 用三参版本传自己的 reason，
-     * 这样日志里 {@code noteStart} 与 {@code guard start} 是同一个来源，
-     * 不会出现「上报 receiver、守护也记 receiver」的巧合。保留两参重载只为
-     * 将来新增入口时不必凭空编一个 reason。</p>
+     * <p>1.0.4-beta.14 删掉了原来的两参 {@code guard(Context,String)} 重载：
+     * 它自己承认「当前没有调用点」，而两个入口都用三参版本传真实来源，
+     * 留着只会让人误以为还有一条会走 {@code receiver} 的隐藏路径。</p>
      */
-    public static void guard(Context c, String addr) {
-        startGuard(c, addr, "receiver");
-    }
-
-    /** 同上，由调用方给出自己的 reason（伴侣唤醒与开机广播要能分开看）。 */
     public static void guard(Context c, String addr, String reason) {
         startGuard(c, addr, reason);
     }
@@ -722,8 +732,16 @@ public final class AutoConnectMode {
        实现上用「最近一次用户手点的时刻」而不是布尔标志：服务在另一个执行时序里
        读这个值，布尔标志容易被随后的 start() 覆盖成 false，把用户的手点降级成
        8 分钟。时间戳方案下，「手点后 60 秒内」天然生效，不依赖任何重置。
-       25 秒的延迟必须留在这个 60 秒窗口之内，否则读到的会是 8 分钟。 */
+       25 秒的延迟必须留在这个 60 秒窗口之内，否则读到的会是 8 分钟。
+
+       <b>1.0.4-beta.14：时间戳另存一份到 prefs</b>。静态字段在进程回收后归零，
+       而 ColorOS 速冻后「手点 → 服务起来」完全可能跨进程。{@code q0.smali} 调的是
+       无参静态方法、拿不到 Context，所以由 {@link #prefs(Context)} 顺手缓存
+       Application Context，让这里也能读落盘值。开机广播那条路不经过 App，
+       自然读不到，正好按自动连接走 8 分钟。 */
     private static volatile long sManualAt;
+    /** 最近一次「用户手动接管」的时刻（{@code elapsedRealtime}），供 Dashboard 让位。 */
+    private static volatile long sUserTakeoverAt;
 
     /** 手点车机后多久之内仍按「用户主动」处理首次连接。 */
     private static final long MANUAL_FAST_WINDOW_MS = 60000L;
@@ -734,7 +752,37 @@ public final class AutoConnectMode {
         if (at != 0L && SystemClock.elapsedRealtime() - at < MANUAL_FAST_WINDOW_MS) {
             return FIRST_HIT_MANUAL_MS;
         }
+        /* 进程内字段没了（进程被回收），读落盘的墙钟值兜底。
+           时间被往回调时 delta 为负，按「不在窗口内」处理，与 Dashboard 同判。 */
+        try {
+            Context app = sAppContext;
+            if (app != null) {
+                long wall = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .getLong(KEY_MANUAL_AT, 0L);
+                long delta = System.currentTimeMillis() - wall;
+                if (wall > 0L && delta >= 0L && delta < MANUAL_FAST_WINDOW_MS) {
+                    return FIRST_HIT_MANUAL_MS;
+                }
+            }
+        } catch (Throwable ignored) {
+            /* 读不到就按自动连接处理，不影响启动 */
+        }
         return FIRST_HIT_PASSIVE_MS;
+    }
+
+    /**
+     * 距离上一次「用户手动接管」是否在 {@code ms} 以内。
+     *
+     * <p>{@code Dashboard.refresh()} 在用户点「重新连接」后还会跑好几轮，而
+     * {@code wireless-session-status} 里的 {@code reason="Stopped by user"} 要等
+     * 服务真正起来才被改写。那几轮里若照常记账，刚被清掉的 {@code last_stop_at}
+     * 会立刻被重新写成 now —— 用户刚做的接管被自己的界面撤销，面板又显示
+     * 「车机恢复中，已等 0 秒」并静默 3 分钟。用这个短窗口让界面跳过记账。
+     * 刻意用进程内时间戳：窗口只覆盖「服务起来之前」那几秒，不该跨进程延续。</p>
+     */
+    public static boolean userTakeoverWithin(long ms) {
+        long at = sUserTakeoverAt;
+        return at > 0L && SystemClock.elapsedRealtime() - at < ms;
     }
 
     /* 手点：25 秒。不能再是 4 秒 —— 那个数字是「用户等不及」的妥协，
@@ -757,10 +805,13 @@ public final class AutoConnectMode {
      * 连续补发却始终没有活会话（{@link #GUARD_MAX_BLIND_TRIES}）、
      * 探测不到会话状态（{@link #LINK_UNKNOWN} 只等待，窗口到期自然收手）。</p>
      *
-     * <p>「等待」与「停下」要分开看：<b>只等不补发</b>的情形有四种 —— 会话在跑
-     * （{@code LINK_UP}）、探测不到会话状态（{@code LINK_UNKNOWN}）、
-     * 用户刚断开（否决窗口 20 秒）、用户刚主动断开进入车机冷启动（{@link #recoveringFromUserStop}）。
-     * 这四种都不算收手，窗口照样走，条件消失后立刻恢复补发。</p>
+     * <p>「等待」与「停下」要分开看。<b>只等不补发</b>的情形有七种，全都不算收手，
+     * 窗口照样走，条件消失后立刻恢复补发：会话在跑（{@code LINK_UP}）、
+     * 探测不到会话状态（{@code LINK_UNKNOWN}）、探测不到就绪状态
+     * （{@code ready-unknown}，beta.14 起）、用户刚断开（否决窗口 20 秒）、
+     * 用户刚主动断开进入车机冷启动（{@link #recoveringFromUserStop}）、
+     * 距上次 START 不到 2.5 秒（自节流）、以及 {@link #start} 报告
+     * 「这次 START 没发出去」（beta.14 起不消耗补发次数）。</p>
      *
      * <p>已经在守时不重置窗口：否则每次 onResume 都会把窗口续上，等于无限重试。</p>
      */
@@ -788,8 +839,17 @@ public final class AutoConnectMode {
         if (already) {
             return;
         }
+        /* 带上「挂上那一刻」的状态快照与线程身份。19:24 日志里
+           {@code guard start reason=skipped-running} 之后一行 stop 都没有，
+           按代码 2 秒后必然 tick 并 cancel("connected")；没有就说明 tick 没跑。
+           有了 link/ready 两列才能区分「其实当时已连好却没收手」和
+           「当时探测不到、守护只等待」，也能看出 Handler 是不是主线程被冻结。 */
         log(c, "guard start reason=" + reason
-                + " window=" + GUARD_WINDOW_MS + "ms backoff=2/4/8/16/30s");
+                + " window=" + GUARD_WINDOW_MS + "ms backoff=2/4/8/16/30s"
+                + " link=" + linkName(linkState())
+                + " ready=" + linkName(readyState())
+                + " caller=" + Thread.currentThread().getName()
+                + " handler=main");
         GUARD_HANDLER.removeCallbacks(GUARD_TASK);
         GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_FIRST_MS);
     }
@@ -819,7 +879,7 @@ public final class AutoConnectMode {
                写进 prefs 让面板自检卡片能显示。
                只有守护在跑的那一次才有值，且必须「真的等过一段」才算数：
                {@code autoConnect} 发现会话已在跑也会挂守护（reason=skipped-running），
-               那种情况下 sessionReady() 往往两秒内就为真，写进去的 2 秒会把
+               那种情况下 readyState() 往往两秒内就为 LINK_UP，写进去的 2 秒会把
                自检卡片的「上次连接耗时」变成一个假的漂亮数字。 */
             if ("connected".equals(reason) && age >= MIN_CONNECT_SAMPLE_MS) {
                 try {
@@ -830,22 +890,33 @@ public final class AutoConnectMode {
             }
         }
         /* 任何「用户主动接管」（列表点车机 = manual-device、面板点重连 =
-           dashboard-manual）都做三件事：
+           dashboard-manual）都在这里统一做四件事：
            1) 清掉「车机恢复中」的计时 —— 用户不想等了、自己在操作，
-              面板就不该继续显示「已等 N 秒」；
+              面板就不该继续显示「已等 N 秒」，后续自动重连也不该被挡；
            2) 记下「用户手点」的时刻（{@link #sManualAt}）—— 这一次的首次主动
               连接走 25 秒，不能跟着自动连接去等 8 分钟；
-           3) 后续的自动重连也不该被那个 3 分钟窗口挡住。
+           3) 记下「用户接管」的时刻，供 Dashboard 在服务起来之前跳过
+              「断开时刻」记账（{@link #userTakeoverWithin}）；
+           4) 上报这一次 START（{@link #noteStart}）—— 四个发 START 的入口里，
+              开机广播、伴侣唤醒、面板重连都有钩子，唯独纯 smali 的
+              MainActivity.A0() 没有；不补的话 sStarted/sLastStartAt 不更新，
+              Dashboard 的 startedWithin(3s) 让位与守护自节流都看不到它。
            放在这里而不是各调用点，是为了让新加的入口天然继承这几条。 */
         if (c != null && reason != null && reason.contains("manual")) {
-            sManualAt = SystemClock.elapsedRealtime();
+            long nowRt = SystemClock.elapsedRealtime();
+            sManualAt = nowRt;
+            sUserTakeoverAt = nowRt;
+            noteStart(reason);
             try {
                 SharedPreferences ui = prefs(c);
-                if (ui.getLong("last_stop_at", 0L) != 0L) {
-                    ui.edit().remove("last_stop_at").apply();
+                SharedPreferences.Editor e = ui.edit();
+                if (ui.getLong(KEY_STOP_AT, 0L) != 0L) {
+                    e.remove(KEY_STOP_AT);
                 }
+                e.putLong(KEY_MANUAL_AT, System.currentTimeMillis());
+                e.apply();
             } catch (Throwable ignored) {
-                /* 同上 */
+                /* 落盘失败不影响主流程：进程内时间戳仍然生效 */
             }
         }
     }
@@ -906,9 +977,18 @@ public final class AutoConnectMode {
             cancelGuard(c, "auto-off");
             return;
         }
-        if (sessionReady()) {
+        int ready = readyState();
+        if (ready == LINK_UP) {
             noteGuardState(c, "connected");
             cancelGuard(c, "connected");
+            return;
+        }
+        if (ready == LINK_UNKNOWN) {
+            /* s1() 查不到时不能当成「还没连好」：若 L1() 恰好又能返回 LINK_DOWN，
+               守护就会补发 START，打断可能已经建立好的会话。与 linkState()
+               的三态保持同一套语义 —— 查不到只等待、不补发。 */
+            noteGuardState(c, "ready-unknown");
+            GUARD_HANDLER.postDelayed(GUARD_TASK, LINK_RETRY_MS);
             return;
         }
         /* 用户刚主动断开：车机在冷启动，补发只会全部超时并干扰它。
@@ -958,20 +1038,31 @@ public final class AutoConnectMode {
             GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);
             return;
         }
-        synchronized (LOCK) {
-            if (!sGuardOn) {
-                return;
-            }
-            sGuardTries = tries + 1;
-        }
         boolean wifiMode = prefs(c).getBoolean(KEY_MODE, false);
         long handle = wifiMode ? currentWifiHandle(c) : 0L;
-        long wait = nextDelay(tries + 1);
-        log(c, "guard retry n=" + (tries + 1) + " age=" + age + "ms"
-                + " next=" + wait + "ms"
-                + " mode=" + (handle != 0L ? "wlan" : "bt-wait"));
         /* enforceGap=false：守护本身就是节流（退避 2~30 秒），再吃 8 秒窗口会被自己挡掉。 */
-        start(c, addr, handle, "guard-" + (tries + 1), false, NO_TOKEN);
+        boolean sent = start(c, addr, handle, "guard-" + (tries + 1), false, NO_TOKEN);
+        long wait;
+        if (sent) {
+            /* 只有真的发出去了才消耗一次额度。 */
+            synchronized (LOCK) {
+                if (sGuardOn) {
+                    sGuardTries = tries + 1;
+                }
+            }
+            wait = nextDelay(tries + 1);
+            log(c, "guard retry n=" + (tries + 1) + " age=" + age + "ms"
+                    + " next=" + wait + "ms"
+                    + " mode=" + (handle != 0L ? "wlan" : "bt-wait"));
+        } else {
+            /* START 被节流 / 会话在跑 / 探测不到：以前无条件 tries+1 并打
+               {@code guard retry n=}，日志虚报「补发过」，还会让
+               {@code no session after N tries} 按虚数提前收手。
+               这里也走「状态变化才打」：否则 8 分钟里每 4 秒落一行
+               deferred，正好把本版想看的 tick 证据淹掉。 */
+            wait = GUARD_INTERVAL_MS;
+            noteGuardState(c, "deferred");
+        }
         GUARD_HANDLER.postDelayed(GUARD_TASK, wait);
     }
 
@@ -1001,32 +1092,41 @@ public final class AutoConnectMode {
     }
 
     /**
-     * 会话是否真的就绪（{@code WirelessCarPlayService.s1()} = running && ready_for_source）。
+     * 会话是否真的就绪（{@code WirelessCarPlayService.s1()} = running && ready_for_source），
+     * 返回 {@link #LINK_UP} / {@link #LINK_DOWN} / {@link #LINK_UNKNOWN}。
      *
      * <p>用 s1 而不是 L1 判断「连好了」：L1 只是「服务在跑」，从发出 START 到真的能出画面
      * 之间还有一段；那一段里补发 START 会打断正在建立的会话。</p>
      *
-     * <p>查不到就返回 false（=「还没就绪」），由 {@link #linkState} 再决定要不要补发；
-     * 查找失败同样只退避 {@link #LINK_RETRY_MS}，不永久放弃。</p>
+     * <p>1.0.4-beta.14 改成三态：原来查不到返回 {@code false}（=「还没就绪」），
+     * 可 {@code L1()} 若恰好还能返回 LINK_DOWN，守护就会补发 START 打断可能已经
+     * 建立好的会话。「查不到」必须和「没连好」分开，与 {@link #linkState()} 一致。</p>
      */
-    private static boolean sessionReady() {
+    private static int readyState() {
+        long now = SystemClock.elapsedRealtime();
+        if (sS1LookupDone && sS1Method == null && now - sS1RetryAt < LINK_RETRY_MS) {
+            return LINK_UNKNOWN;
+        }
         try {
             Method m = sS1Method;
             if (m == null) {
-                long now = SystemClock.elapsedRealtime();
-                if (sS1LookupDone && now - sS1RetryAt < LINK_RETRY_MS) {
-                    return false;
-                }
                 m = Class.forName(SERVICE_CLS).getMethod("s1");
                 sS1Method = m;
                 sS1LookupDone = true;
             }
             Object r = m.invoke(null);
-            return r instanceof Boolean && ((Boolean) r).booleanValue();
+            if (!(r instanceof Boolean)) {
+                return LINK_UNKNOWN;
+            }
+            return ((Boolean) r).booleanValue() ? LINK_UP : LINK_DOWN;
         } catch (Throwable t) {
-            sS1RetryAt = SystemClock.elapsedRealtime();
+            /* 清空 method 才能让上面的退避生效。以前退避只在「方法没找到」时
+               判断，getMethod 成功但 invoke 抛异常时 m 非空，退避被整个跳过，
+               守护每轮 tick 都会撞一次异常。 */
+            sS1Method = null;
+            sS1RetryAt = now;
             sS1LookupDone = true;
-            return false;
+            return LINK_UNKNOWN;
         }
     }
 
@@ -1149,13 +1249,13 @@ public final class AutoConnectMode {
      * 永久失败会让上面那个危险路径变成常态。</p>
      */
     private static int linkState() {
+        long now = SystemClock.elapsedRealtime();
+        if (sL1LookupDone && sL1Method == null && now - sL1RetryAt < LINK_RETRY_MS) {
+            return LINK_UNKNOWN;
+        }
         try {
             Method m = sL1Method;
             if (m == null) {
-                long now = SystemClock.elapsedRealtime();
-                if (sL1LookupDone && now - sL1RetryAt < LINK_RETRY_MS) {
-                    return LINK_UNKNOWN;
-                }
                 m = Class.forName(SERVICE_CLS).getMethod("L1");
                 sL1Method = m;
                 sL1LookupDone = true;
@@ -1166,7 +1266,9 @@ public final class AutoConnectMode {
             }
             return ((Boolean) r).booleanValue() ? LINK_UP : LINK_DOWN;
         } catch (Throwable t) {
-            sL1RetryAt = SystemClock.elapsedRealtime();
+            /* 同 {@link #readyState}：清空 method 才能让退避分支生效。 */
+            sL1Method = null;
+            sL1RetryAt = now;
             sL1LookupDone = true;
             return LINK_UNKNOWN;
         }
@@ -1181,10 +1283,11 @@ public final class AutoConnectMode {
        手动断开会让服务停掉、RFCOMM 监听被拆，车机随即进入它自己的冷启动周期，
        17:18 日志三次实测 78 / 79 / 78 秒。这段时间里手机发起的任何主动连接都是
        5.15 秒超时（4 轮 16 次全败），还会把原生 recovery 推到 exhausted ——
-       既没用又添乱。Dashboard 早就按这个窗口让位（RECOVERY_WINDOW_MS），
-       守护之前没看它，于是「后台补发」和「别去打扰」各说各话。
-       两点必须同值：这里和 Dashboard.RECOVERY_WINDOW_MS。 */
-    private static final long RECOVERY_QUIET_MS = 180000L;
+       既没用又添乱。Dashboard 早就按这个窗口让位，守护之前没看它，
+       于是「后台补发」和「别去打扰」各说各话。
+       <b>1.0.4-beta.14 起这是唯一来源</b>：Dashboard.RECOVERY_WINDOW_MS 直接引用
+       本常量，不再靠两处 180000 加注释互相点名（改一处忘另一处就会分裂）。 */
+    public static final long RECOVERY_QUIET_MS = 180000L;
     /** 与 {@code Dashboard} 同一个 prefs 键；写入方是 Dashboard，本类只读。 */
     private static final String KEY_STOP_AT = "last_stop_at";
 
@@ -1210,25 +1313,47 @@ public final class AutoConnectMode {
     }
 
     private static SharedPreferences prefs(Context c) {
+        /* 顺手缓存 Application Context：{@code firstHitDelayMs()} 是 q0.smali 调的
+           无参静态方法，进程被回收后要靠它读落盘的「用户手点时刻」。 */
+        if (c != null && sAppContext == null) {
+            Context app = c.getApplicationContext();
+            if (app != null) {
+                sAppContext = app;
+            }
+        }
         return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    /** 同时写 Logcat 与 App 导出日志；反射失败不影响业务。 */
+    /**
+     * 同时写 Logcat 与 App 导出日志；反射失败不影响业务。
+     *
+     * <p>1.0.4-beta.14：查找失败改为<b>退避重试</b>，不再永久放弃。原来
+     * {@code sLogLookupDone} 一旦置位就再也不查，而 {@code c0.g} 是用户导出日志的
+     * 唯一通道 —— 一次瞬时失败（类尚未加载 / 运行时限制）之后，所有 CONNSEL 诊断
+     * 就只进 Logcat，导出的日志里一行都没有。历史上两次「装错包」正是靠
+     * {@code CONNSEL_BOOT app=vn/vc} 发现的，这条通道不能一次失败就作废。</p>
+     */
     private static void log(Context c, String body) {
         String line = LOG_PREFIX + body;
         Log.i(TAG, line);
-        if (!sLogLookupDone) {
+        Method m = sLogMethod;
+        if (m == null) {
+            long now = SystemClock.elapsedRealtime();
+            if (sLogLookupDone && now - sLogRetryAt < LOG_RETRY_MS) {
+                return;
+            }
             try {
-                sLogMethod = Class.forName("com.colorplay.app.c0")
+                m = Class.forName("com.colorplay.app.c0")
                         .getMethod("g", Context.class, String.class);
+                sLogMethod = m;
             } catch (Throwable ignored) {
                 /* c0 是包可见 final 类，某些运行时可能拒绝反射；Logcat 已留痕 */
+                m = null;
             } finally {
-                /* 失败也要置位：否则每次 log() 都重试一次 Class.forName 并抛异常。 */
                 sLogLookupDone = true;
+                sLogRetryAt = now;
             }
         }
-        Method m = sLogMethod;
         if (m == null) {
             return;
         }

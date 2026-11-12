@@ -16,6 +16,75 @@
 
 ---
 
+# ColorPlay 1.0.4-beta.14 更新日志
+
+版本：1.0.4-beta.14（versionCode 1000414）
+更新日期：2026-11-12
+基线：**1.0.4-beta.13**
+性质：**交付后四轮 Review；连接策略不变，修判定、协同与可观测性**
+
+beta.13 已装到手机，故新开版本号，不在 `1000413` 上覆盖第二个内容不同的包。
+本版**不改**手点 25 秒 / 自动 8 分钟、守护窗口、车机恢复窗口这些已验证的策略。
+
+## 第一轮 · 状态机与判定正确性
+
+| # | 问题 | 后果 | 修复 |
+|---|---|---|---|
+| 1 | `SessionGuard.onSessionEnd()` 的换传输令牌 `sLastLinkCreatedAt` 命中后不清零 | 2 秒宽限期内后续任何一次**真实**会话结束都被继续当成换传输吞掉：`endSession()` 不执行，`sInSession` 永真、音乐不恢复、`sSucceeded` 不复位 | 当作一次性令牌，命中即清零 |
+| 2 | 用户点「重新连接」时 `cancelGuard(dashboard-manual)` 清掉 `last_stop_at`，但 `wireless-session-status` 里 `reason="Stopped by user"` 要等服务起来才改写 | 中间几轮 `refresh()` 又把刚清掉的时刻写成 now —— 面板回到「已等 0 秒」、`autoReconnectTick` 被静默 3 分钟，**用户刚做的接管被自己的界面撤销** | 暴露进程内「用户接管时刻」，界面在 12 秒短窗口内跳过记账 |
+| 3 | `start()` 的 `skipped-unknown` 不挂守护，注释写「交给下一次 onResume」 | `autoConnect()` 只在 onCreate/onResume 跑，用户停在首页不动就再也不触发 —— 反射一坏，这次自动连接永久没下文 | 同样挂守护（UNKNOWN 分支本来就只等待不补发，反射恢复自然接手） |
+| 4 | `guardTick` 无条件 `tries+1` 并打 `guard retry n=` 后才调 `start()` | `start()` 可能因节流 / 会话在跑 / 探测不到而根本没发 START，日志虚报「补发过」，`no session after N tries` 按虚数提前收手 | `start()` 返回是否真发出，只有发出才消耗额度；没发出只记一次 `guard tick state=deferred`（状态变化才打，不刷屏） |
+| 5 | `sessionReady()` 只有布尔，反射查不到返回 false（=「还没连好」） | 若 `L1()` 恰好还能返回 LINK_DOWN，守护会补发 START 打断可能已连好的会话 | 改三态 `readyState()`，查不到只等待 |
+
+## 第二轮 · 跨文件一致性与全部调用点
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 6 | 四个发 START 的入口里，开机广播 / 伴侣唤醒 / 面板重连都 `noteStart`，唯独纯 smali 的 `MainActivity.A0()` 没有 | 在两处手动入口的统一汇聚点 `cancelGuard(...manual)` 里补 `noteStart`，`startedWithin(3s)` 让位与守护自节流都能看到这次 START；不动 smali |
+| 7 | 恢复窗口 `180000L` 在 `AutoConnectMode` 与 `Dashboard` 各存一份，只靠注释互相点名 | `Dashboard.RECOVERY_WINDOW_MS` 直接引用 `AutoConnectMode.RECOVERY_QUIET_MS`，单一来源 |
+| 8 | `q0.smali` 注释仍写「手点 4 秒」、`AutoConnectReceiver.smali` 仍写「短窗口守护」 | 按 beta.12/13 的实况重写（25 秒 / 8 分钟退避） |
+| 9 | 两参 `guard(Context,String)` 是死代码（注释自己承认无调用点） | 删除 |
+| 10 | 自检卡片用 deprecated `pi.versionCode`，导出日志用 `getLongVersionCode` | 统一到 long |
+| 11 | 「使用情况访问」只看 AppOps `MODE_ALLOWED`，部分 ROM 授权后仍返回 `MODE_DEFAULT` | 加**只做肯定证据**的兜底：`queryUsageStats` 查到记录即判已授权；查不到不作否定 |
+
+## 第三轮 · 并发、生命周期与反射缓存
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 12 | `sManualAt` 是进程内静态、不落盘；ColorOS 速冻后「手点 → 服务起来」可能跨进程，25 秒静默降级成 8 分钟 | 同时在 `wireless-ui` 落一份墙钟时刻；`firstHitDelayMs()` 由 `prefs()` 缓存的 Application Context 读取（q0 是无参静态方法，拿不到 Context）。时间回拨按「不在窗口内」处理 |
+| 13 | `linkState()` / `readyState()` / `CarPlusAuto.isReady()` 的失败退避只写在 `m == null` 分支里 | `getMethod` 成功但 `invoke` 抛异常时 `m` 非空，退避被整个跳过，每轮 tick 都撞异常。改为退避判断提到最前 + 失败时清空 method |
+| 14 | `CarPlusAuto` 类注释称「锁内只做内存读写」，但 `arm()` 确实在锁内调 `Field.get/setBoolean` | 措辞改为「不碰文件、不调 binder、不写日志；Field 访问属纯内存」 |
+
+## 第四轮 · 可观测性与失败路径
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 15 | 自检卡片只显示 ✓/✗，用户报「三个权限都给了还是三个叉」时无法定位 | 缺项时多显示一行 `诊断 api=NUB NLS=pkg AppOps=0 Battery=yes`，截图即可判断是没授权、ROM 口径不同还是组件名不匹配 |
+| 16 | `guard start` 之后有没有 tick、为什么没收手，19:24 那份日志回答不了 | `guard start` 增加 `link= / ready= / caller= / handler=main` 四列，挂上那一刻的状态与线程身份一起自证 |
+| 17 | `markFail()` 抓到空窗口直接 return，不留任何痕迹 | 打一行 `FAILURE_SKIPPED`，仍不占 `sDumped`、不落 `lines=0` 垃圾快照 |
+| 18 | `AutoConnectMode.log()` / `CarPlusAuto.log()` 的 `c0.g` 反射查找失败后**永久放弃** | 导出日志是唯一自证通道（历史上两次装错包靠 `CONNSEL_BOOT` 发现），一次瞬时失败不该让它永久作废；改为 5 秒退避重试 |
+
+另修过时注释：类注释补「查看 ≠ 补发」的完整分支指引，`startGuard` 的「四种只等不补发」改为七种，`SessionGuard` 状态模型补换传输例外。
+
+## 判读
+
+| 现象 | 关键字 |
+|---|---|
+| 守护真的活着 | `guard start ... link=… ready=… caller=… handler=main` → `guard tick state=…` → `guard stop reason=connected` 成对出现 |
+| 守护挂上时其实已连好 | `guard start ... ready=up`，则 2 秒后应有 `stop reason=connected`；没有就是 tick 没跑 |
+| 补发没发出去 | `guard tick state=deferred`（不再虚报 `guard retry n=`，也不每 4 秒刷一行） |
+| 换传输 | `END_IGNORED reason=handoff`（每个会话只应出现一次） |
+| 失败判定被吞 | `FAILURE_SKIPPED ... 现场窗口为空` |
+| 自检仍为叉 | `诊断 api=NUB NLS=pkg AppOps=0 Battery=yes` 里的原值 |
+
+## 已知限制
+
+- 守护仍是进程内主线程 Handler；**19:24 日志里 `guard start` 后无 `stop` 的现象仍未解释**。本版只补证据（状态快照与 tick 日志），不凭猜测改架构。若下一份日志仍是 start 无 tick，下一步才把它挪到独立 `HandlerThread`。
+- `sManualAt` 的落盘兜底只在能拿到 Application Context 时生效；开机广播拉起的进程不经过 App，本来就该走 8 分钟。
+- 真车与盒子回归仍未做；播放 / 暂停切换键、iDrive 旋钮、「不打开 App 后台自动连接」仍不支持。
+
+---
+
 # ColorPlay 1.0.4-beta.13 更新日志
 
 版本：1.0.4-beta.13（versionCode 1000413）

@@ -70,7 +70,8 @@ public final class CarPlusAuto {
     /**
      * 状态锁。{@link #markPending} 可能在后台线程（等 WLAN 线程、binder 线程）调，
      * {@link #tick} 在主线程调，这几个字段是一个整体语义，必须一起读写。
-     * 锁内只做内存读写，不碰文件、不调 log。
+     * 锁内不碰文件、不调 binder、不写日志；{@code Field.get/setBoolean}
+     * 是纯内存字段访问，不属于 I/O。
      */
     private static final Object LOCK = new Object();
 
@@ -103,6 +104,9 @@ public final class CarPlusAuto {
     /** 反射缓存：{@code c0.g(Context,String)} 把诊断写进 App 导出日志。 */
     private static volatile Method sLogMethod;
     private static volatile boolean sLogLookupDone;
+    /** 查找失败后隔 {@link #LOG_RETRY_MS} 再试，不永久放弃导出日志通道。 */
+    private static volatile long sLogRetryAt;
+    private static final long LOG_RETRY_MS = 5000L;
 
     /** 上一次写进日志的状态串，用来只在状态变化时落一条，避免每 800ms 刷一行。 */
     private static volatile String sLastState = "";
@@ -410,17 +414,16 @@ public final class CarPlusAuto {
 
     /** 反射 {@code WirelessCarPlayService.s1()}：连接 + 画面都就绪。 */
     private static boolean isReady() {
+        long now = SystemClock.elapsedRealtime();
+        /* 退避判断放在最前面，且要求 method 为空：以前它嵌在 m==null 分支里，
+           getMethod 成功但 invoke 抛异常时 m 非空，退避被整个跳过 —— tick 每
+           800ms 都会撞一次异常。失败时清空 method 才能真正进入退避。 */
+        if (sReadyLookupDone && sReadyMethod == null && now - sReadyRetryAt < READY_RETRY_MS) {
+            return false;
+        }
         try {
             Method m = sReadyMethod;
             if (m == null) {
-                /* 查找失败不永久缓存：tick 每 800ms 一次，若把「查不到」钉死，
-                   诊断行里的 ready 就永远是 false，之后再也看不出真实状态。
-                   失败后隔 READY_RETRY_MS 再查，与 AutoConnectMode.linkState()
-                   同一套做法。 */
-                long now = SystemClock.elapsedRealtime();
-                if (sReadyLookupDone && now - sReadyRetryAt < READY_RETRY_MS) {
-                    return false;
-                }
                 m = Class.forName("com.colorplay.app.WirelessCarPlayService").getMethod("s1");
                 sReadyMethod = m;
                 sReadyLookupDone = true;
@@ -428,7 +431,10 @@ public final class CarPlusAuto {
             Object r = m.invoke(null);
             return r instanceof Boolean && ((Boolean) r).booleanValue();
         } catch (Throwable t) {
-            sReadyRetryAt = SystemClock.elapsedRealtime();
+            /* 查找失败不永久缓存：tick 每 800ms 一次，若把「查不到」钉死，
+               诊断行里的 ready 就永远是 false。与 AutoConnectMode 同一套做法。 */
+            sReadyMethod = null;
+            sReadyRetryAt = now;
             sReadyLookupDone = true;
             return false;
         }
@@ -482,17 +488,24 @@ public final class CarPlusAuto {
     private static void log(Context c, String body) {
         String line = LOG_PREFIX + body;
         Log.i(TAG, line);
-        if (!sLogLookupDone) {
+        Method m = sLogMethod;
+        if (m == null) {
+            long now = SystemClock.elapsedRealtime();
+            if (sLogLookupDone && now - sLogRetryAt < LOG_RETRY_MS) {
+                return;
+            }
             try {
-                sLogMethod = Class.forName("com.colorplay.app.c0")
+                m = Class.forName("com.colorplay.app.c0")
                         .getMethod("g", Context.class, String.class);
+                sLogMethod = m;
             } catch (Throwable ignored) {
                 /* c0 是包可见 final 类，某些运行时可能拒绝反射；Logcat 已留痕 */
+                m = null;
             } finally {
                 sLogLookupDone = true;
+                sLogRetryAt = now;
             }
         }
-        Method m = sLogMethod;
         if (m == null) {
             return;
         }

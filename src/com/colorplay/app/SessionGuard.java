@@ -43,6 +43,10 @@ import java.util.Locale;
  *                      绝不是会话结束，不关守护、不恢复音乐
  *   AudioRescue.onSessionEnd() ──> 服务明确结束会话：sInSession=false，
  *                      失败未就绪时触发快照；成功过才恢复音乐
+ *   （例外）CONNECTION_CREATED / CARPLAY_CONTROL_CONNECTING 后 2 秒内的
+ *                      onSessionEnd 是蓝牙→WiFi 换传输的旧链路收尾：
+ *                      只打 END_IGNORED、不判失败、也不 endSession()，
+ *                      否则会把正在建立的新会话阶段打点一起清掉
  * </pre>
  * 失败快照由守护线程<b>无条件</b>处理（不受 sInSession 影响），否则
  * 「会话刚结束、快照还没落盘」这条最常见的失败路径会永远触发不到。
@@ -237,6 +241,11 @@ public final class SessionGuard {
             long created = sLastLinkCreatedAt;
             if (created > 0L
                     && SystemClock.elapsedRealtime() - created < HANDOFF_GRACE_MS) {
+                /* 一次性令牌：命中即消费。不清的话，2 秒宽限期内后续任何一次
+                   **真实的**会话结束都会被同一个标记继续吞掉 —— endSession()
+                   不执行，sInSession 永真、sSucceeded 不复位、本机音乐不恢复。
+                   换传输在一个会话里只发生一次，令牌用掉就该失效。 */
+                sLastLinkCreatedAt = 0L;
                 emit("END_IGNORED reason=handoff 旧传输收尾，新连接已在建立中（不判失败）");
                 return;
             }
@@ -393,6 +402,9 @@ public final class SessionGuard {
            lines=0 trace=」，读日志的人会以为那一次连不上，其实 2 秒后就连上了。
            空窗口不占 sDumped —— 后面真有失败仍能落一份完整现场。 */
         if (window.isEmpty()) {
+            /* 不落无效快照，但要留一行：否则「有一次失败判定被吞了」在日志里
+               完全看不出来，下次排查会以为调用链根本没走到这里。 */
+            emit("FAILURE_SKIPPED reason=" + reason + " 现场窗口为空，不落 lines=0 快照");
             return;
         }
         sDumped = true;

@@ -172,7 +172,9 @@
     invoke-static {p1}, Lcom/colorplay/app/CarPlusAuto;->markPending(Landroid/content/Context;)V
 
     # 1.0.4-beta.10: 开机 / ACL 连接这条路同样只有一次机会——发出去若没人连上，
-    # 原来只能干等用户开 App。挂上短窗口守护，让后台自己补发（v2 此刻仍是地址）。
+    # 原来只能干等用户开 App。挂上后台守护让后台自己补发（v2 此刻仍是地址）。
+    # 1.0.4-beta.11 起是「8 分钟窗口 + 2/4/8/16/30 秒退避」，不再是短窗口；
+    # 期间车机自己连进来最好，服务挂了才由守护补发。
     # 1.0.4-beta.10: noteStart 与 guard 用同一个 reason，日志里不再出现
     # 「上报 receiver、守护也记 receiver」这种看不出是谁发起的巧合。
     const-string v4, "receiver"
