@@ -53,7 +53,7 @@ class DebugFileLogTest {
         // 「无标记 → 返回全文」，历史轮次的噪音全混进导出。
         val text =
             "old line\n" +
-                "[12:00:00.000] ${DebugFileLog.LEGACY_SESSION_MARKER}\n" +
+                "[12:00:00.000] ${DebugFileLog.LEGACY_SESSION_MARKERS.first()}\n" +
                 "legacy session line\n"
         val slice = DebugFileLog.currentSessionSlice(text)
         assertTrue(slice.contains("legacy session line"))
@@ -64,12 +64,23 @@ class DebugFileLogTest {
     fun newestOfBothMarkersWins() {
         // 同一个文件里前半段旧版本、后半段新版本：必须取最靠后的那个标记
         val text =
-            "[12:00:00.000] ${DebugFileLog.LEGACY_SESSION_MARKER}\n" +
+            "[12:00:00.000] ${DebugFileLog.LEGACY_SESSION_MARKERS.first()}\n" +
                 "legacy line\n" +
                 "[13:00:00.000] ${DebugFileLog.SESSION_MARKER}\n" +
                 "current line\n"
         val slice = DebugFileLog.currentSessionSlice(text)
         assertTrue(slice.contains("current line"))
         assertTrue(!slice.contains("legacy line"))
+    }
+
+    @Test
+    fun carPToCarLMarkerStillSlices() {
+        // 上一代（CarPToCarL 1.2.38）写下的日志：本分支改名后也必须能按会话切开，
+        // 否则历史轮次的日志会整段混进导出。
+        val marker = DebugFileLog.LEGACY_SESSION_MARKERS.last()
+        val text = "old line\n[12:00:00.000] $marker\nprevious generation line\n"
+        val slice = DebugFileLog.currentSessionSlice(text)
+        assertTrue(slice.contains("previous generation line"))
+        assertTrue(!slice.contains("old line"))
     }
 }

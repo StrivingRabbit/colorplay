@@ -20,7 +20,8 @@ val appVersionCode =
         .let { (major, minor, patch) -> major.toInt() * 10_000 + minor.toInt() * 100 + patch.toInt() }
 
 /**
- * 发布签名配置：从仓库外的 `keystore.properties` 读取（已在 .gitignore 排除）。
+ * 发布签名配置：从仓库根目录下、已被 .gitignore 排除的 `keystore.properties` 读取
+ * （文件不入库，模板见 `keystore.properties.example`；证书必须与 0.1.0 保持一致）。
  * 文件缺失时 release 退回 **debug 签名**——这样 fork 者与 CI 无需私钥也能
  * `assembleRelease` 出可安装的包；正式发布务必配置真实签名。
  *

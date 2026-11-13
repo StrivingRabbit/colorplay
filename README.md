@@ -1,4 +1,4 @@
-# colorPlay-next — CarPToCarL × ColorPlay 合并实验（CarPlay 协议 + 本机 ColorPlay 引擎）
+# colorPlay-next — CarPlay 协议 + 本机 ColorPlay 引擎（实验分支）
 
 > **本分支（colorplay-next）与上游 CarPToCarL 的关系**：代码基线 = 上游
 > [jjuugk/CarPToCarL](https://github.com/jjuugk/CarPToCarL) `1.2.38`（MIT © 2026 lizhihua），
@@ -6,11 +6,29 @@
 > 从荣耀车联（`com.baidu.carlife.honor`）换成 **ColorPlay（OPPO/一加 Car+，
 > `com.oplus.ocar`）**——见 `util/CarLifeEngine.kt`。连接层永远是 CarPlay 协议
 > （手机冒充 iPhone），内容层调用手机上的 CarLife 引擎，符合「盒子只有 CarPlay」的约束。
-> 引擎未装时自动回落荣耀车联/通用 CarLife。**实验性质**：OPPO 引擎的端口行为、
-> 画布协商、音频通道均未真车验证，详见交付说明。
+> 引擎识别日志按 ColorPlay > 荣耀车联 > 通用 CarLife 排序；**劫持本身只认 127.0.0.1 的
+> 7240 端口**，实际接管哪个引擎取决于谁在监听，与包名无关。**实验性质**：OPPO 引擎的端口
+> 行为、画布协商、音频通道均未真车验证，详见交付说明。
 >
-> **以下为上游 CarPToCarL 1.2.38 原始文档**（本分支在此基础上改名与改引擎；
-> 其中的下载链接指向上游发布，与本分支无关）：
+> **ColorPlay APK 必须保持安装**（它就是引擎）；两者包名不同，可共存。
+
+## 本分支当前状态（速查）
+
+| 项 | 值 |
+| --- | --- |
+| 应用名 / 包名 | `colorPlay-next` / `com.emxxme.colorplaynext` |
+| 版本 | `0.1.0` / versionCode `100`（0.x = 实验阶段） |
+| 代码基线 | 上游 CarPToCarL `1.2.38` |
+| 画面 / 音频来源 | 本地劫持 CarLife 引擎（v3 起默认开启、唯一来源），优先 ColorPlay `com.oplus.ocar` |
+| 引擎识别 | `util/CarLifeEngine.kt` + `CARLIFE_ENGINE: detected=` 日志；三个候选包名已声明进 `<queries>` |
+| 签名 | 独立证书 `CN=colorPlay-next`（**后续更新不可换证书**），keystore 不入库 |
+| 构建 | JDK 17 + Gradle 8.13 + AGP 8.7.3；本机需给 JVM 传代理参数，见第六节 |
+| 交付 | 仓库外的《colorPlay-next-0.1.0 版本说明.md》与同名 APK；**本分支不提供上游 APK 下载** |
+| 验证状态 | 编译 / 单测 / 验签 / badging 通过；**装机、真车、盒子联调全部未做** |
+
+> **以下为上游 CarPToCarL 1.2.38 原始文档存档**：其中的版本号、应用名、包名、下载直链、
+> 引擎描述与工具链说明一律指上游，不代表本分支；凡与上方速查表冲突，以速查表为准。
+> 例外：第六节「构建」、第七节目录树、第九节签名文件名已按本分支实际情况重写。
 
 ---
 
@@ -32,6 +50,9 @@
 ---
 
 ## 立即下载
+
+> ⚠️ **本节是上游存档**：下面链接指向上游 CarPToCarL 1.2.38 的 APK，包名与签名都与本分支
+> 不同，**不要拿它当 colorPlay-next 安装**，也不要用它覆盖安装本分支的包。
 
 **最新正式版**（免编译，直接装）：
 
@@ -55,11 +76,14 @@
 
 ## 一、项目简介
 
+> 下表是**上游 1.2.38 当时的状态**（存档，故保留旧版本号/应用名/包名/下载链接）；
+> 本分支当前状态请看文首「本分支当前状态（速查）」。
+
 | 项    | 值                                                                             |
 | ---- | ----------------------------------------------------------------------------- |
 | 当前版本 | `1.2.38`（正式版；**连接前先体检、断开时主动拆链，并补齐「我们在收音」「会话结束了」两件一直没对车机说的事**。① **连接前体检**：每次启动连接/自动连接时一次性列出 11 项（蓝牙权限与开关、WiFi 权限与开关、本机地址、定位服务、目标设备已配对、设备名、通知、通知使用权、电池优化），UI 与日志共用同一份结论，不再出现「界面说就绪、日志说没权限」。热点也不信自己的 `boundCarSsid` 账本，改为**问系统**并分 `READY / ADOPT / NOT_READY / WRONG_NETWORK / ABSENT` 五态：只有「掉了」才重连，「在但没就绪」只等地址——此时重发 specifier 会把自己刚建立的网络拆掉。② **会话生命周期收敛**：建链加闸门（同一条会话只允许一个发起者，编号/来源/耗时/被拦次数入日志，必要时可强行接手），收尾加唯一执行者（同一时刻只拆一次，其余请求合并，30 秒卡死强制接手）。③ **0x4300 重连阶梯**：SSID 读不到时也探测当前 WiFi、一轮内试完三档；拿不到 ACK 时 45 秒快速重连换档；某档成功后又转判静默时不再把它钉死；ctrl 广播端口固定不漂移。④ **协议合规**：上报本机 `appStates`——语音识别期间告诉车机「我在收音」，让它关掉音频输出以提升识别率（导航播报不算说话，否则放音乐时车机也会闭嘴）；断开按 AIS 23.3.1 步骤 9~11 逐级 TEARDOWN，把原来 15 秒「车机自己猜」变成主动告知；通话流补 `vocoderInfo`（报真实采样率，不报 8000）；并开始读车机 `/info` 的 `extendedFeatures` 声明清单，可选键按清单决定发不发。单测 678 例 0 失败；版本号唯一来源是 `app/build.gradle.kts` 顶部 `appVersionName`） |
 | 下载   | **[`CarPToCarL-1.2.38.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.2.38/CarPToCarL-1.2.38.apk)**（见上方「立即下载」）       |
-| 包名   | `com.emxxme.colorplaynext`                                             |
+| 包名   | `io.github.shaonialife.carptocar`（上游；本分支为 `com.emxxme.colorplaynext`） |
 | 应用名  | **CarPToCarL**（不含任何第三方商标）                                                     |
 | 最低系统 | Android 12（minSdk 31，targetSdk 34）                                            |
 | 适用车型 | 支持**无线 CarPlay** 的车机（真车已验证：奥迪 MIB3；测试台：DiPlay / xcertplay）                    |
@@ -72,8 +96,10 @@
 [CarDeck](https://github.com/shaonialife/cardeck) 是一个**独立项目**（MIT 许可，版权归其作者，
 与本项目**不是同一作者**），目标同样是「让 Android 手机扮演 CarPlay 发送端」。本项目在开发中
 **参考了它的 iAP2 / AirPlay 协议实现、密码学封装、蓝牙链路与工程骨架**；按其 MIT 许可，
-版权与许可声明已保留在 [NOTICE](NOTICE) 第 0 节。运行时仍可见的历史命名（日志目录
-`下载/CarDeck`、进程启动行 `CarDeck`）沿用自参考对象，不代表依赖该应用。
+版权与许可声明已保留在 [NOTICE](NOTICE) 第 0 节。上游 1.2.38 仍可见的历史命名
+（日志目录 `下载/CarDeck`、进程启动行 `CarDeck`）沿用自参考对象；**本分支已统一为
+`下载/colorPlay-next` 与 `colorPlay-next` 进程启动行**，旧标记只在读取历史日志时兼容，
+不代表依赖该应用。
 
 两者真正的区别在**画面来源**：
 
@@ -637,49 +663,41 @@ adb shell "run-as com.emxxme.colorplaynext cat files/main_debug.log"
 
 ---
 
-## 六、构建
+## 六、构建（本分支按实际环境重写）
 
-> 本项目**固定使用 JDK 17**（`.tools/jdk-17.0.20.1+1`，Temurin 17），  
-> `gradle.properties` 的 `org.gradle.java.home` 已指向它，**不要改**。  
-> 系统默认 `JAVA_HOME` 若指向 JDK 8 会导致编译极慢甚至卡死。
+> 上游原文里的 `.tools/` 自包含工具链（JDK 17 + SDK + Gradle 8.10.2 + Windows adb.exe）
+> **没有导入本分支**，照抄那些命令会直接失败。下面是本分支 0.1.0 实际验证过的环境。
 
-```bash
-# 推荐：wrapper 已改为本地发行版（不再访问 services.gradle.org）
-./gradlew assembleDebug --offline
-```
-
-也可以直接调本地 Gradle：
+- JDK 17（构建时显式 `export JAVA_HOME=...`；仓库不写死本机路径）、Android SDK platform 34、
+  AGP 8.7.3 / Kotlin 2.0.21、Gradle **8.13**（`gradle/wrapper/gradle-wrapper.properties`）。
+- 本机访问 `services.gradle.org` 与 Maven 仓库需要给 JVM 传代理参数；端口随环境变化，
+  **不写进仓库**。已缓存的发行版在 `~/.gradle/wrapper/dists/gradle-8.13-bin/`。
 
 ```bash
-./.tools/gradle-8.10.2/bin/gradle assembleDebug -I .tools/init-mirror.gradle
+export JAVA_HOME=<JDK 17 路径>
+export GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=<代理端口> -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=<代理端口>"
+./gradlew :app:assembleRelease :app:testDebugUnitTest --no-daemon --console=plain
 ```
 
-其它命令：
+wrapper 仍无法下载发行版时，直接用本机缓存的 Gradle 可执行文件：
 
 ```bash
-./gradlew :app:assembleRelease      # 发布包（1.0.0 起为正式版；需联网下载 lint-gradle，曾缺失时用 --offline 会失败）
-./gradlew testDebugUnitTest         # 单元测试（33 个测试文件）
-./gradlew :app:lintDebug            # lint 检查
+GRADLE_BIN=$(echo ~/.gradle/wrapper/dists/gradle-8.13-bin/*/gradle-8.13/bin/gradle)
+"$GRADLE_BIN" --no-daemon --console=plain \
+  -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=<代理端口> \
+  -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=<代理端口> \
+  :app:assembleRelease :app:testDebugUnitTest
 ```
 
-- `.tools/` 是**项目内自包含的工具链**（JDK 17 + Android SDK 34 / build-tools 34.0.0 +
-  Gradle 8.10.2 发行版 zip），不依赖任何外部目录，也不入库（`.gitignore`）。
-  `gradle.properties` 的 `org.gradle.java.home`、`local.properties` 的 `sdk.dir`、
-  `gradle-wrapper.properties` 的 `distributionUrl` 全部指向这个目录。
-- `init-mirror.gradle` 把依赖源指向腾讯云镜像（`google()` / `mavenCentral()` 本机易超时）。
-- 产物：debug → `app/build/outputs/apk/debug/app-debug.apk`；  
-  release → `app/build/outputs/apk/release/app-release.apk`（归档到 `dist/`，`dist/` 不入版本库）。
-- **不自己编译也行**：正式包在各版本的
-  [Releases](https://github.com/jjuugk/CarPToCarL/releases) 页面直接下载，
-  固定直链 <https://github.com/jjuugk/CarPToCarL/releases/latest/download/CarPToCarL-latest.apk> 始终指向最新版。
+其它命令：`:app:lintDebug`（lint 基线 `app/lint-baseline.xml`）、`testDebugUnitTest`。
 
-### 安装与调试
-
-```bash
-# adb 不在 PATH 时，项目内自带一份（.tools/platform-tools/）
-./.tools/platform-tools/adb.exe install -r app/build/outputs/apk/debug/app-debug.apk
-./.tools/platform-tools/adb.exe shell am start -n com.emxxme.colorplaynext/.MainActivity
-```
+- 产物：`app/build/outputs/apk/release/app-release.apk`。release 签名读仓库根
+  `keystore.properties`（已 gitignore，模板 `keystore.properties.example`）；
+  **必须与 0.1.0 用同一证书**，换证书 = 已装用户必须卸载重装。
+- 安装 / 调试（本机 adb 在 `~/platform-tools/adb`）：
+  `adb install -r app/build/outputs/apk/release/app-release.apk`、
+  `adb shell am start -n com.emxxme.colorplaynext/.MainActivity`。
+- 上游 Releases 的 APK 是**另一个包**（不同包名 / 不同签名），不要拿来覆盖本分支。
 
 ---
 
@@ -690,14 +708,13 @@ adb shell "run-as com.emxxme.colorplaynext cat files/main_debug.log"
 ### 根目录
 
 ```
-CarPToCarL/
+colorplay-next/
 ├── app/                          # 唯一的 Android 应用模块
 ├── docs/                         # 协议知识库与逆向结论
-├── gradle/wrapper/               # wrapper（指向项目内 .tools/ 的发行版 zip）
-├── .tools/                       # 自包含工具链：JDK17 / Android SDK34 / Gradle 8.10.2 / platform-tools
+├── gradle/wrapper/               # Gradle 8.13 wrapper（官方源 / 本机缓存，仓库不含 .tools）
 ├── build.gradle.kts              # 根构建脚本
-├── settings.gradle.kts           # 项目名 + 仓库/镜像源
-├── gradle.properties             # JVM 参数 + org.gradle.java.home（固定 JDK 17）
+├── settings.gradle.kts           # 项目名 + 仓库源
+├── gradle.properties             # JVM 参数（JDK 17 由本机 JAVA_HOME 提供）
 ├── keystore.properties.example   # 签名配置模板
 ├── .editorconfig                 # Kotlin/ktlint 代码风格
 ├── LICENSE                       # MIT + 授权范围说明（不授予第三方协议/专利）
@@ -808,7 +825,8 @@ app/src/main/aidl/com/emxxme/colorplaynext/input/ICarInput.aidl
   （`1.0.3` → `10003`，`1.0.0` → `10000`；旧实验版 `0.2.19` → `219`，升级路径连续）。
 - **签名**：release 默认退回 debug 签名；正式分发前配置真实签名：
   1. 复制 `keystore.properties.example` → `keystore.properties`（已 gitignore）
-  2. `keytool -genkeypair -v -keystore carptocar-release.jks -alias carptocar -keyalg RSA -keysize 4096 -validity 10000`
+  2. `keytool -genkeypair -v -keystore colorplay-next.keystore -alias colorplay-next -keyalg RSA -keysize 4096 -validity 10950`
+     （本分支 0.1.0 已用这套参数生成证书；**后续更新必须沿用同一文件**，切勿重新生成）
   3. 填密码后 `assembleRelease`，用 `apksigner verify --print-certs` 确认证书 CN 非 `Android Debug`
 
 > ⚠️ 私钥泄露 = 任何人可签发能覆盖安装的更新；私钥丢失 = 已装用户再也收不到更新。
@@ -833,7 +851,7 @@ app/src/main/aidl/com/emxxme/colorplaynext/input/ICarInput.aidl
   > 结论先写在这里：**开源可以继续；收费只做「赞助 / 技术支持」，不要把 APK 或订阅当商品卖。**
   > 卖软件会让「被要求下架」升级为「可主张赔偿」，而 MFi 认证与 iAP2 协议这两块，
   > 本项目的 MIT 授权一点都不覆盖。
-- 应用名为 **CarPToCarL**，**不含**任何第三方商标；已配对的真车 / 电脑名称一律不写进仓库
+- 应用名为 **colorPlay-next**（上游存档段落里的 CarPToCarL 是历史名），**不含**任何第三方商标；已配对的真车 / 电脑名称一律不写进仓库
   （文档与测试里是 `Audi_MMI_0000` / `AA:BB:CC:DD:EE:FF` 这类占位值）。
 - 「CarPlay」「AirPlay」「CarLife」「MMI」「MagicOS」均为其权利人的商标，文中出现仅作
   **描述性引用**，不代表任何关联、授权或认证。

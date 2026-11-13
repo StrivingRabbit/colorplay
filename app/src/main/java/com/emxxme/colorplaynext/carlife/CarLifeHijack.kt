@@ -16,12 +16,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 本模块冒充车机连上本机引擎（优先 `com.oplus.ocar`/ColorPlay，兼容荣耀车联），
  * 把它的 H.264 码流与 9240/9241 PCM 直通转发给 CarPlay 车机/盒子（不重编码）。
  *
- * 2026-10-24 产品方向变更：默认画面来源回归 **CarPToCarL 自绘桌面**（CarPToCarL 自己扮演
- * 「CarLife+ 发送端」的内容角色，协议仍是 CarPlay/AirPlay，见 SessionController
- * 的自绘分支）。本模块降级为 opt-in：只有用户在设置里打开「本地 CarLife 劫持」
- * 才会守候 7240 并接管原生 CarLife+ 码流。
+ * 方向变更史（**别按旧注释理解当前状态**）：2026-10-24 一度改为「自绘桌面」并把本模块
+ * 降级为 opt-in（v2 迁移），随后自绘桌面被移除、v3 迁移把劫持一次性改回默认开启。
+ * **当前状态（colorplay-next 0.1.0）：本地劫持是唯一画面/音频来源，默认开启**
+ * （见 isEnabled() 的默认值与下方 v3 迁移标记）；关掉 = 永远黑屏。
+ * 三个 KEY_MIGRATED_* 只是老安装的一次性迁移标记，不是当前的开关逻辑。
  *
- * 开启后的行为不变（劫持**先于**车机会话启动）：
+ * 劫持**先于**车机会话启动：
  *
  * ```
  * 打开 App → prewarm()：只起一个「守候线程」，**不拉起 CarLife+**
@@ -94,14 +95,13 @@ object CarLifeHijack {
     private const val KEY_SETTLE_REINIT = "carlife_settle_reinit"
 
     /**
-     * 一次性迁移标记 v1（历史）：曾把劫持对老安装强制开启一次。
-     *
-     * 2026-10-24 方向变更后被 v2 取代：v2 把被 v1 强开的劫持一次性关回去，
-     * 默认画面来源回归 CarPToCarL 自绘桌面。
+     * 一次性迁移标记 v1（**历史链，勿据此判断当前状态**）：曾把劫持对老安装强制开启一次。
+     * 之后 v2 又把它一次性关回去（当时默认画面来源一度回归自绘桌面），最终 v3 改回
+     * 默认开启。当前状态以 [isEnabled] 和类上方总注释为准。
      */
     private const val KEY_MIGRATED_ON = "carlife_hijack_default_on_v1"
 
-    /** 一次性迁移标记 v2：劫持回归 opt-in，默认关闭（只执行一次）。 */
+    /** 一次性迁移标记 v2（历史，已被 v3 推翻）：劫持回归 opt-in，默认关闭（只执行一次）。 */
     private const val KEY_MIGRATED_OFF_V2 = "carlife_hijack_default_off_v2"
 
     /**
@@ -368,6 +368,9 @@ object CarLifeHijack {
         private set
 
     /** 已劫持并收到流（车机连接前就该为 true）。 */
+    /** 守候线程是否已启动；与「是否已连上引擎」无关（连上才算 [isActive]）。 */
+    val isWatching: Boolean get() = running.get()
+
     val isStreaming: Boolean get() = running.get() && client?.isRunning == true && hasVideo
 
     /**
@@ -505,20 +508,43 @@ object CarLifeHijack {
      *
      * 只在后台轮询 7240：用户在引擎（colorplay-next 主目标 = ColorPlay/`com.oplus.ocar`，
      * 荣耀车联同样可用）里点「无线连接」后端口一开就被接管。
-     * 可在 App 启动时调用；重复调用安全（已在跑直接返回 true）。
-     * 成功只代表「守候线程已启动」，真正连上后 [isStreaming] 才变 true。
+     * 可在 App 启动时调用；重复调用安全（已在跑返回 true，并发调用只有一个真正初始化）。
+     * 初始化失败返回 false 并回滚全部状态；成功只代表「守候线程已启动」，
+     * 真正连上后 [isStreaming] 才变 true。
      */
     fun prewarm(
         context: Context,
         log: (String) -> Unit,
     ): Boolean {
-        if (running.get()) return true
-        running.set(true)
+        // 原子抢占：App 启动与设置开关可能同时调用，只允许一个起守候线程。
+        // 抢占后初始化若抛异常必须回滚：running 留在 true 会让后续 prewarm 一律短路返回
+        // true，而守候线程根本没起来（永久黑屏、日志里也没有痕迹）。
+        if (!running.compareAndSet(false, true)) return true
+        return try {
+            prewarmLocked(context, log)
+        } catch (t: Exception) {
+            stop()
+            log("CARLIFE: prewarm 失败，已回滚守候状态：${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
+    }
+
+    /** [prewarm] 的实际初始化：只在抢占 running=true 后调用，异常由上层统一 stop() 回滚。 */
+    private fun prewarmLocked(
+        context: Context,
+        log: (String) -> Unit,
+    ): Boolean {
         logSink = log
-        appContext = context.applicationContext
-        // colorplay-next：识别本机 CarLife 引擎（优先 ColorPlay/com.oplus.ocar），只记日志
-        // ——劫持本身走 localhost 端口，不依赖包名；这条日志用于真车日志自证装的是什么引擎。
-        log("CARLIFE_ENGINE: detected=" + (CarLifeEngine.firstInstalled(context.applicationContext) ?: "none"))
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        // 只记日志自证「装的是哪个引擎」：劫持走 7240 端口，不按包名挑选连接对象。
+        // 一次查询同时供 displayNameOf 使用，避免在启动路径上重复查 PackageManager。
+        val enginePkg = CarLifeEngine.firstInstalled(appCtx)
+        log(
+            "CARLIFE_ENGINE: detected=${enginePkg ?: "none"}" +
+                " display=${CarLifeEngine.displayNameOf(enginePkg) ?: "none"}" +
+                "（劫持按 7240 端口接管，与包名无关）",
+        )
         // 上次连过的车机画布：首轮 98311 就按它申请，引擎才有可能在建编码器时就用对尺寸
         // （详见 CarCanvasMemory 的说明）。没有缓存 = 首次连这台车，只能先用默认 1280×720。
         val cachedCanvas = CarCanvasMemory.last(context)
@@ -738,14 +764,14 @@ object CarLifeHijack {
             // 引擎起来并监听 7240，但拿不到荣耀的画面源——引擎只会把「荣耀车联 Powered by
             // MagicOS」欢迎页反复编码送过来（恒定 ~10KB 静止帧），车机侧表现为
             // 「连接成功但长时间没画面」。真实画面必须由荣耀车联自己创建虚拟屏后才有，
-            // 所以改回：用户手动打开 CarLife+ 点「无线连接」，本线程只负责守候并接管。
+            // 所以改回：用户手动打开 ColorPlay（Car+）或荣耀车联、点「无线连接」，本线程只负责守候并接管。
             if (!portListening(CarLifeProtocol.PORT_CMD)) {
                 hasVideo = false
                 if (!announcedWait) {
                     announcedWait = true
                     logSink?.invoke(
                         "CARLIFE: 7240 未监听，等待本机 CarLife 引擎启动" +
-                            "（请在手机端打开 CarLife+ 并点「无线连接」，端口一开立即接管）",
+                            "（请打开 ColorPlay/Car+ 并进入「无线连接」监听态；荣耀车联同理，端口一开立即接管）",
                     )
                 }
                 sleep(1500)

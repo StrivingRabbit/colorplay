@@ -11,7 +11,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 日志导出：把运行日志写成 `下载/CarPToCarL/CarPToCarL-log-<时间>.txt`，普通文件管理器可见。
+ * 日志导出：把运行日志写成 `下载/colorPlay-next/colorPlay-next-log-<时间>.txt`，普通文件管理器可见。
  *
  * 为什么落 MediaStore.Downloads 而不是应用私有目录：
  *  - `filesDir` / `getExternalFilesDir` 普通用户在文件管理器里找不到（Android 11+

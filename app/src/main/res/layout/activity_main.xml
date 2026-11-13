@@ -141,6 +141,8 @@
                             android:src="@drawable/ic_car" />
                     </FrameLayout>
 
+                    <!-- 示意图里车机屏幕的标签：标的是车机/盒子侧的 CarPlay 协议，
+                         不是本应用名（应用名见 @string/app_name，不含第三方商标）。 -->
                     <TextView
                         android:id="@+id/hubCaption"
                         android:layout_width="wrap_content"
@@ -148,7 +150,7 @@
                         android:layout_gravity="center_horizontal|bottom"
                         android:layout_marginBottom="10dp"
                         android:letterSpacing="0.22"
-                        android:text="CARPTOCARL"
+                        android:text="CARPLAY"
                         android:textColor="#5C6B6B"
                         android:textSize="10sp"
                         android:textStyle="bold" />

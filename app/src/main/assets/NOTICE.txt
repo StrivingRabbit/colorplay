@@ -21,11 +21,12 @@ does not apply to them.
   copyright notice and permission notice be retained, and both are reproduced
   above; no other condition applies.
 
-  Older builds carried the reference project's name in user-visible strings (the
-  "Download/CarDeck" log directory, the "CarDeck" process-start line). Current
-  builds use "CarPToCarL" throughout; the old paths may still exist on devices
-  upgraded from those builds. That naming is inherited from the reference
-  project and does not indicate a runtime dependency on the CarDeck application.
+  Historical names (CarDeck in older builds, CarPToCarL in upstream 1.2.38)
+  survive only in legacy log files and in one CarLife wire-protocol field (the
+  98386 HU identifier, kept unchanged for interoperability). This branch is
+  named "colorPlay-next": app label, log directory "Download/colorPlay-next" and
+  process-start line all use that name. None of this indicates a runtime
+  dependency on the CarDeck application.
 
 --------------------------------------------------------------------------------
 1. AndroidX / Jetpack  (Apache License 2.0)
@@ -86,8 +87,8 @@ does not apply to them.
 --------------------------------------------------------------------------------
 4. Build-time only (NOT distributed in the APK)
 --------------------------------------------------------------------------------
-  Gradle 8.10.2 / Gradle Wrapper        Apache License 2.0
-  Android Gradle Plugin 8.5.x          Apache License 2.0
+  Gradle 8.13 / Gradle Wrapper         Apache License 2.0
+  Android Gradle Plugin 8.7.3          Apache License 2.0
   JUnit 4.13.2 (unit tests only)       Eclipse Public License 1.0
 
   These artifacts are used to build or test the project and are not part of the

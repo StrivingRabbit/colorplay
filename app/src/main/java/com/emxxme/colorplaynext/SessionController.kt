@@ -262,7 +262,7 @@ object SessionController {
      *
      * 打开后每轮会话：建音频流之前先绑一个本地 UDP 端口，把端口写进主音频 SETUP 的
      * `dataPort`（真 iPhone 要麦就是这个写法，不是另开 `input=true` 的流），
-     * 建流成功后由 [MicUplink] 收包、解密、把 PCM 落成 wav 到 `下载/CarPToCarL`。
+     * 建流成功后由 [MicUplink] 收包、解密、把 PCM 落成 wav 到 `下载/colorPlay-next`。
      *
      * 验证内容只有一件：**车机到底推不推**。日志看 `MIC: …`，wav 用耳朵听。
      * 通了之后再谈「灌进 CarLife 9242」——那一步引擎认不认注入还是未知。
@@ -659,7 +659,7 @@ object SessionController {
      * 派发系统媒体键。桌面音乐卡的按钮与车机/方向盘媒体键（Consumer HID）共用这一路径。
      *
      * 优先级：**先直投当前活跃音乐会话的 transportControls**（不依赖焦点路由，精确命中
-     * 手机音乐 App，避开 CarPToCarL 自身 AudioTrack 抢占焦点导致的「暂停不生效」），
+     * 手机音乐 App，避开 本 App 自身 AudioTrack 抢占焦点导致的「暂停不生效」），
      * 直投失败再回退到 AudioManager 全局路由。
      */
     fun dispatchMediaKey(keyCode: Int) {
@@ -5570,7 +5570,7 @@ object SessionController {
                                 SessionTrace.markLinked()
                                 if (host != null) {
                                     // CarLife 本地劫持是**唯一**画面来源（2026-10-24 用户要求
-                                    // 移除 CarPToCarL 自己的隐形屏画面）：手机原生 CarLife+ 的
+                                    // 移除本 App 自己的隐形屏画面）：手机原生 CarLife+ 的
                                     // H.264 直接送进车机通道，不做 GL 合成、不重编码。
                                     // 码流在 App 启动时（CarLifeHijack.prewarm）就已开始接收并
                                     // 缓存 GOP，这里只需把数据端口接上再把缓存帧灌进去。

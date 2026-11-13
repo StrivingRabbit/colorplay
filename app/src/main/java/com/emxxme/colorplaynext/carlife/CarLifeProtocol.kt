@@ -386,6 +386,10 @@ internal object CarLifeProtocol {
         var list = ByteArray(0)
         for (item in items) list += pbBytes(2, item)
         val cnt = items.size
+        // 字段 4 是 98386 特征配置里的「车机标识」字符串、字段 5 是伪造的 HU MAC，
+        // 二者都是发给引擎的**协议 payload**，不是应用显示名。故意沿用上游字面量
+        // "CarPToCarL"：改名属于协议层变更，引擎可能据此判断来源，与应用改名无关，
+        // 本分支首版不动协议。若将来要改，须与真车 A/B 一起验证。
         return pbVarint(1, cnt) + list + pbVarint(3, 0) + pbString(4, "CarPToCarL") + pbString(5, "00:11:22:33:44:55")
     }
 

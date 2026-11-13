@@ -12,7 +12,7 @@ import java.util.Locale
 /**
  * 把车机麦克风上行的 PCM 落成 wav，方便**人耳直接判断**「推过来的到底是人声、静音还是噪声」。
  *
- * 为什么落 `下载/CarPToCarL` 而不是应用私有目录：
+ * 为什么落 `下载/colorPlay-next` 而不是应用私有目录：
  *  - 与 [LogExporter] 同一套约定，文件管理器里直接看得到、能点开播放；
  *  - 荣耀机是 release 包（`run-as` 不可用、`allowBackup=false`），`filesDir` 里拿不出来，
  *    而 `/sdcard/Download` 可以直接 `adb pull`。

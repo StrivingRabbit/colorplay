@@ -25,11 +25,16 @@ object DebugFileLog {
     const val SESSION_MARKER = "===== colorPlay-next 进程启动（本次日志起点）====="
 
     /**
-     * 改名前的标记（应用曾叫 CarDeck）。**故意保留旧字符串**：设备上可能存着旧版本写的
-     * 日志文件，那时标记是旧名。只认新名会让这些文件退化成「无标记 = 返回全文」，
-     * 用户导出历史日志时反而多出大量无关内容。
+     * 历代启动标记（CarDeck → CarPToCarL → colorPlay-next）。**故意保留旧字符串**：
+     * 设备上或用户导入的文件里可能存着前两代写的日志，只认新名会退化成
+     * 「无标记 = 返回全文」，导出历史日志时反而多出大量无关内容。
+     * 列表顺序无关：[currentSessionSlice] 取文件中下标最靠后的那条。
      */
-    internal const val LEGACY_SESSION_MARKER = "===== CarDeck 进程启动（本次日志起点）====="
+    internal val LEGACY_SESSION_MARKERS =
+        listOf(
+            "===== CarDeck 进程启动（本次日志起点）=====",
+            "===== CarPToCarL 进程启动（本次日志起点）=====",
+        )
 
     /**
      * 写入本次启动标记。由 [com.emxxme.colorplaynext.SenderApp.onCreate] 调用一次；
@@ -57,9 +62,9 @@ object DebugFileLog {
      * 无标记 → 全文：旧版本写入的文件里没有标记，此时全量比空更好。
      */
     internal fun currentSessionSlice(text: String): String {
-        // 新旧两种标记都认，取最靠后的那个：同一个文件里可能前半段是旧版本写的。
+        // 历代标记都认，取最靠后的那个：同一个文件里可能前半段是旧版本写的。
         val best =
-            listOf(SESSION_MARKER, LEGACY_SESSION_MARKER)
+            (listOf(SESSION_MARKER) + LEGACY_SESSION_MARKERS)
                 .map { marker -> marker to text.lastIndexOf(marker) }
                 .filter { it.second >= 0 }
                 .maxByOrNull { it.second }

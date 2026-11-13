@@ -24,8 +24,11 @@ object AppVersion {
      * **安装包的 versionName**——2026-11-07 就因为一条「1.2.27」的日志误判成新包已生效，
      * 白白跑了一轮实车（日志里 0x4E09 还在发「未知设备」，那两项修复其实没装）。
      * 每次打测试包改这里的值；正式发版前清空。
+     *
+     * 0.1.0 经两轮 review 后**同 versionCode 重建**，这里标 `r2`：启动日志显示
+     * `0.1.0 #r2`，可与初版 0.1.0 的日志区分（两者 versionName/versionCode 完全相同）。
      */
-    const val BUILD_TAG = ""
+    const val BUILD_TAG = "r2"
 
     @Volatile
     private var cached: String? = null

@@ -467,7 +467,7 @@ class MainActivity : AppCompatActivity() {
      *
      * 权限这里只调用一次 [connectionPermissionLauncher]：以前是「先申请蓝牙权限、
      * 授权后再申请 WLAN 权限」两段接力，于是用户会连着看到两个内容几乎一样的系统框
-     * （都带应用名），看起来就像「一直提示要与 CarPToCarL 配合的设备」。
+     * （都带应用名），看起来就像「一直提示要与 colorPlay-next 配合的设备」。
      */
     private fun ensureBluetoothReady(onReady: () -> Unit) {
         // 体检先落日志：它是**唯一**在「被权限拦住、根本没走到连接流程」时也会执行的位置，
@@ -561,7 +561,7 @@ class MainActivity : AppCompatActivity() {
      * connectionPermissionLauncher（一次请求，系统只弹一个「附近的设备」框），
      * 位置服务检查上移进 ensureBluetoothReady()。原因是旧结构在首次连接时会
      * 依次弹「蓝牙」「附近的 WLAN 设备」「通知」三个系统框，用户体感就是
-     * 「一直提示要与 CarPToCarL 配合的设备」。
+     * 「一直提示要与 colorPlay-next 配合的设备」。
      */
 
     /**
@@ -741,11 +741,17 @@ class MainActivity : AppCompatActivity() {
 
         deviceSubtitle = findViewById(R.id.deviceSubtitle)
         carLifeStatus = findViewById(R.id.carLifeStatus)
-        // 状态行兼作「重启守候」入口：不拉起任何应用，只是重新开始盯 7240 端口
+        // 状态行兼作「启动守候」入口：不拉起任何应用，只是重新盯 7240 端口。
+        // 判断必须用 isWatching（守候线程是否在跑）而不是 isActive（是否已连上引擎）：
+        // 引擎没开时 isActive=false 但线程一直在守候，用 isActive 会打印「已重启」却
+        // 被 prewarm 的 running 短路，实际什么都没做。已在跑时不强制 stop()，避免打断握手。
         carLifeStatus.setOnClickListener {
-            if (!CarLifeHijack.isActive) {
-                log("CARLIFE: 手动重启守候（等待你打开 CarLife+ 的无线连接）")
-                CarLifeHijack.prewarm(applicationContext) { line -> runOnUiThread { log(line) } }
+            if (CarLifeHijack.isWatching) {
+                log("CARLIFE: 守候线程已在运行，等待引擎监听 7240（请确认已在 ColorPlay/Car+ 点过「无线连接」）")
+            } else {
+                log("CARLIFE: 手动启动守候（等待你打开 ColorPlay/Car+ 的无线连接）")
+                val started = CarLifeHijack.prewarm(applicationContext) { line -> runOnUiThread { log(line) } }
+                if (!started) log("CARLIFE: 守候启动失败，本轮不会有车机画面（见回滚日志）")
             }
         }
         signalWaves = findViewById(R.id.signalWaves)
@@ -1297,13 +1303,14 @@ class MainActivity : AppCompatActivity() {
         CarInputClient.logSink = { line -> log(line) }
 
         // 启动即开始守候 CarLife 端口 —— 车机画面的唯一来源（隐形屏已按用户要求移除）。
-        // **不自动拉起 CarLife+**：由用户手动打开它并点「无线连接」，端口一开即接管。
+        // **不自动拉起引擎**：由用户手动打开 ColorPlay（Car+）并点「无线连接」，端口一开即接管。
         if (CarLifeHijack.isEnabled(this)) {
             mainHandler.postDelayed(
                 {
-                    CarLifeHijack.prewarm(applicationContext) { line ->
+                    val started = CarLifeHijack.prewarm(applicationContext) { line ->
                         runOnUiThread { log(line) }
                     }
+                    if (!started) log("CARLIFE: 守候启动失败，本轮不会有车机画面（见回滚日志）")
                 },
                 800L,
             )
@@ -2405,7 +2412,7 @@ class MainActivity : AppCompatActivity() {
     private fun sh(cmd: String): String = shExec(cmd).output
 
     /**
-     * 导出日志到「下载/CarPToCarL/」并弹窗告知位置。
+     * 导出日志到「下载/colorPlay-next/」并弹窗告知位置。
      */
     private fun exportLogFile(scope: LogExporter.Scope = LogExporter.Scope.CURRENT_SESSION) {
         snack(if (scope == LogExporter.Scope.ALL) "正在导出全部日志…" else "正在导出本次启动的日志…")
@@ -2517,7 +2524,7 @@ class MainActivity : AppCompatActivity() {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         if (runCatching { startActivity(view) }.isSuccess) return
-        // 无文本查看器时退到「文件管理器」：DocumentsUI 的内部存储根（用户按路径进 下载/CarPToCarL）
+        // 无文本查看器时退到「文件管理器」：DocumentsUI 的内部存储根（用户按路径进 下载/colorPlay-next）
         val storageRoot =
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(

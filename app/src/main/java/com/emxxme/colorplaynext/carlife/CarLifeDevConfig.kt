@@ -3,6 +3,7 @@ package com.emxxme.colorplaynext.carlife
 import android.content.Context
 import android.os.Environment
 import android.util.Base64
+import com.emxxme.colorplaynext.util.CarLifeEngine
 import java.io.File
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -146,18 +147,22 @@ object CarLifeDevConfig {
     /**
      * 拼一条 adb shell 命令，把自定义分辨率写进引擎私有目录的 ratio.json。
      *
-     * 引擎路径 = `getExternalFilesDir(null)` = `/sdcard/Android/data/com.baidu.carlife.honor/files/`，
+     * 引擎路径 = `getExternalFilesDir(null)` = `/sdcard/Android/data/<引擎包名>/files/`，
      * 应用层（无 root）写不进去，所以返回命令文本供 adb 侧执行（PC 上有 adb 时）。
      * 荣耀机第三方包 logcat 加密、release 不可 run-as，但 shell 写文件不受影响。
      *
-     * @param pkgName CarLife 引擎包名（colorplay-next 主目标 = ColorPlay/`com.oplus.ocar`；
-     *   荣耀机 `com.baidu.carlife.honor` 仍可用，见 [com.emxxme.colorplaynext.util.CarLifeEngine]）
+     * **当前没有调用点**：这只是引擎侧自定义分辨率的备用调试手段（MainActivity 里注明
+     * 「CarLifeDevConfig 保留备用」）。真正决定劫持哪个引擎的是 7240 端口，不是这里的包名。
+     * 默认值取 [CarLifeEngine.PRIMARY] 以保持单一真源；若实际装的是荣耀/通用引擎，
+     * 调用方须显式传入 `CarLifeEngine.firstInstalled(context)` 的结果。
+     *
+     * @param pkgName 引擎包名（默认 = ColorPlay/`com.oplus.ocar`）
      */
     fun buildRatioShellCommand(
         width: Int,
         height: Int,
         userCn: String,
-        pkgName: String = "com.oplus.ocar",
+        pkgName: String = CarLifeEngine.PRIMARY,
     ): String {
         val content = buildRatioContent(width, height, userCn)
         // printf 直接落盘，避免 shell 引号/转义问题；路径按引擎 getExternalFilesDir(null) 拼。

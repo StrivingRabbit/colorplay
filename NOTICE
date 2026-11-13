@@ -21,9 +21,12 @@ does not apply to them.
   copyright notice and permission notice be retained, and both are reproduced
   above; no other condition applies.
 
-  Historical naming that remains visible at runtime (log directory
-  "Download/CarDeck", the "CarDeck" process-start line) is inherited from the
-  reference project; it does not indicate a runtime dependency on CarDeck.
+  Historical names (CarDeck in older builds, CarPToCarL in upstream 1.2.38)
+  survive only in legacy log files and in one CarLife wire-protocol field (the
+  98386 HU identifier, kept unchanged for interoperability). This branch is
+  named "colorPlay-next": app label, log directory "Download/colorPlay-next" and
+  process-start line all use that name. None of this indicates a runtime
+  dependency on the CarDeck application.
 
 --------------------------------------------------------------------------------
 1. AndroidX / Jetpack  (Apache License 2.0)
