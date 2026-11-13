@@ -1,3 +1,19 @@
+# colorPlay-next — CarPToCarL × ColorPlay 合并实验（CarPlay 协议 + 本机 ColorPlay 引擎）
+
+> **本分支（colorplay-next）与上游 CarPToCarL 的关系**：代码基线 = 上游
+> [jjuugk/CarPToCarL](https://github.com/jjuugk/CarPToCarL) `1.2.38`（MIT © 2026 lizhihua），
+> 改名 colorPlay-next（包名 `com.emxxme.colorplaynext`），并把本机 CarLife 引擎主目标
+> 从荣耀车联（`com.baidu.carlife.honor`）换成 **ColorPlay（OPPO/一加 Car+，
+> `com.oplus.ocar`）**——见 `util/CarLifeEngine.kt`。连接层永远是 CarPlay 协议
+> （手机冒充 iPhone），内容层调用手机上的 CarLife 引擎，符合「盒子只有 CarPlay」的约束。
+> 引擎未装时自动回落荣耀车联/通用 CarLife。**实验性质**：OPPO 引擎的端口行为、
+> 画布协商、音频通道均未真车验证，详见交付说明。
+>
+> **以下为上游 CarPToCarL 1.2.38 原始文档**（本分支在此基础上改名与改引擎；
+> 其中的下载链接指向上游发布，与本分支无关）：
+
+---
+
 # CarPToCarL — 让 Android 手机充当 CarPlay 发送端，把原生 CarLife 投到车机
 
 一台普通 Android 手机（未 root）扮演 **CarPlay 发送端（iPhone 角色）**，  
@@ -43,7 +59,7 @@
 | ---- | ----------------------------------------------------------------------------- |
 | 当前版本 | `1.2.38`（正式版；**连接前先体检、断开时主动拆链，并补齐「我们在收音」「会话结束了」两件一直没对车机说的事**。① **连接前体检**：每次启动连接/自动连接时一次性列出 11 项（蓝牙权限与开关、WiFi 权限与开关、本机地址、定位服务、目标设备已配对、设备名、通知、通知使用权、电池优化），UI 与日志共用同一份结论，不再出现「界面说就绪、日志说没权限」。热点也不信自己的 `boundCarSsid` 账本，改为**问系统**并分 `READY / ADOPT / NOT_READY / WRONG_NETWORK / ABSENT` 五态：只有「掉了」才重连，「在但没就绪」只等地址——此时重发 specifier 会把自己刚建立的网络拆掉。② **会话生命周期收敛**：建链加闸门（同一条会话只允许一个发起者，编号/来源/耗时/被拦次数入日志，必要时可强行接手），收尾加唯一执行者（同一时刻只拆一次，其余请求合并，30 秒卡死强制接手）。③ **0x4300 重连阶梯**：SSID 读不到时也探测当前 WiFi、一轮内试完三档；拿不到 ACK 时 45 秒快速重连换档；某档成功后又转判静默时不再把它钉死；ctrl 广播端口固定不漂移。④ **协议合规**：上报本机 `appStates`——语音识别期间告诉车机「我在收音」，让它关掉音频输出以提升识别率（导航播报不算说话，否则放音乐时车机也会闭嘴）；断开按 AIS 23.3.1 步骤 9~11 逐级 TEARDOWN，把原来 15 秒「车机自己猜」变成主动告知；通话流补 `vocoderInfo`（报真实采样率，不报 8000）；并开始读车机 `/info` 的 `extendedFeatures` 声明清单，可选键按清单决定发不发。单测 678 例 0 失败；版本号唯一来源是 `app/build.gradle.kts` 顶部 `appVersionName`） |
 | 下载   | **[`CarPToCarL-1.2.38.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.2.38/CarPToCarL-1.2.38.apk)**（见上方「立即下载」）       |
-| 包名   | `io.github.shaonialife.carptocar`                                             |
+| 包名   | `com.emxxme.colorplaynext`                                             |
 | 应用名  | **CarPToCarL**（不含任何第三方商标）                                                     |
 | 最低系统 | Android 12（minSdk 31，targetSdk 34）                                            |
 | 适用车型 | 支持**无线 CarPlay** 的车机（真车已验证：奥迪 MIB3；测试台：DiPlay / xcertplay）                    |
@@ -291,7 +307,7 @@ App 侧不需要再改什么：`carlife_fps` 默认就是 **60**，连接建立 
 | 触摸回传             | ✅     | 车机触摸 → CarLife 通道注入；坐标以 **SPS 真实分辨率**为基准，触摸异步队列不积压                                   |
 | 双指触控（缩放）      | 🧪     | 1.0.7 起双指手势改走复合动作通道 `0x68001`（动作码带指针索引），单指仍走单点通道；详见 [docs/touch-multitouch.md](docs/touch-multitouch.md) |
 | 启动后自动连接       | ✅     | 打开 App 即自动发起连接，**默认开启**；「连接准备」里可关掉改为手动。2026-10-25 荣耀 PTP-AN10 冷启动实测：无人操作即可自动建会话并推流 |
-| 目标帧率跟随车机     | ✅     | 车机 `/info displays[0].maxFPS` 报了就按它出帧（夹在 24–120），没报按 60；判定见 [app/src/main/java/io/github/shaonialife/carptocar/video/StreamFps.kt](app/src/main/java/io/github/shaonialife/carptocar/video/StreamFps.kt) |
+| 目标帧率跟随车机     | ✅     | 车机 `/info displays[0].maxFPS` 报了就按它出帧（夹在 24–120），没报按 60；判定见 [app/src/main/java/com/emxxme/colorplaynext/video/StreamFps.kt](app/src/main/java/com/emxxme/colorplaynext/video/StreamFps.kt) |
 | 60fps 投屏         | ✅     | 手机端「荣耀车联 → 设置 → 投屏显示设置 → 帧率 = 60」；默认档为 20fps                                         |
 | 自绘隐形桌面（launcher） | 保留    | 早期主路径，现非默认；画面唯一来源已是 CarLife 劫持                                                       |
 
@@ -616,7 +632,7 @@ VIDEO: 帧 #N … 已发送
 调试文件日志在应用私有目录 `files/main_debug.log`：
 
 ```bash
-adb shell "run-as io.github.shaonialife.carptocar cat files/main_debug.log"
+adb shell "run-as com.emxxme.colorplaynext cat files/main_debug.log"
 ```
 
 ---
@@ -662,7 +678,7 @@ adb shell "run-as io.github.shaonialife.carptocar cat files/main_debug.log"
 ```bash
 # adb 不在 PATH 时，项目内自带一份（.tools/platform-tools/）
 ./.tools/platform-tools/adb.exe install -r app/build/outputs/apk/debug/app-debug.apk
-./.tools/platform-tools/adb.exe shell am start -n io.github.shaonialife.carptocar/.MainActivity
+./.tools/platform-tools/adb.exe shell am start -n com.emxxme.colorplaynext/.MainActivity
 ```
 
 ---
@@ -705,7 +721,7 @@ CarPToCarL/
 | [docs/audio-channel-watchdog.md](docs/audio-channel-watchdog.md)               | 音频通道（9240 / 9241）断链与沉默看门狗：为何「有画面没声音」 |
 | [docs/connect-hardening.md](docs/connect-hardening.md)                         | 配对失败定性、候选地址、阶段预算、多屏选择：连接健壮性四处加固 |
 
-### 主源码包结构（`app/src/main/java/io/github/shaonialife/carptocar/`）
+### 主源码包结构（`app/src/main/java/com/emxxme/colorplaynext/`）
 
 
 ```
@@ -754,7 +770,7 @@ CarPToCarL/
 
 ```
 
-app/src/main/aidl/io/github/shaonialife/carptocar/input/ICarInput.aidl
+app/src/main/aidl/com/emxxme/colorplaynext/input/ICarInput.aidl
 
 ```
 
@@ -762,7 +778,7 @@ app/src/main/aidl/io/github/shaonialife/carptocar/input/ICarInput.aidl
 
 ### 单元测试
 
-`app/src/test/java/io/github/shaonialife/carptocar/`，共 **33** 个测试文件，重点覆盖协议编解码与密码学：
+`app/src/test/java/com/emxxme/colorplaynext/`，共 **33** 个测试文件，重点覆盖协议编解码与密码学：
 
 - `airplay/`：PairVerify、BinaryPlist、控制通道加密、流帧加密、Timing
 - `iap2/`：编解码、Link 引擎、发送端会话

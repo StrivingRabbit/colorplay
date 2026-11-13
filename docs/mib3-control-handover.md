@@ -206,7 +206,7 @@ cd /c/Users/jjuugk/Desktop/CarPToCarL
 ```bash
 ADB=.tools/android-sdk/platform-tools/adb.exe
 $ADB install -r app/build/outputs/apk/release/app-release.apk
-$ADB shell dumpsys package io.github.shaonialife.carptocar | grep -E "versionCode|versionName"
+$ADB shell dumpsys package com.emxxme.colorplaynext | grep -E "versionCode|versionName"
 ```
 
 - **降级装不了**：`adb install -r -d` 的 `-d` 只对 debuggable 包生效，release 会报
@@ -218,7 +218,7 @@ $ADB shell dumpsys package io.github.shaonialife.carptocar | grep -E "versionCod
 1. **app 内实时**：首页日志卡 / 控制面板不显示日志，但日志卡里能看到 `EA:` 开头的行。
 2. **导出**（推荐）：点「导出日志」→ 手机 `下载/CarPToCarL/CarPToCarL-log-<时间>.txt`，
    再 `adb pull /sdcard/Download/CarPToCarL/ .tmp/logs/`。
-3. **debug 包**（临时排查用）：`$ADB shell "run-as io.github.shaonialife.carptocar tail -n 400 files/main_debug.log"`
+3. **debug 包**（临时排查用）：`$ADB shell "run-as com.emxxme.colorplaynext tail -n 400 files/main_debug.log"`
 
 **关键 grep 词**：`EA:`、`ea00`、`ea03`、`ea04`、`0x1d01 EA 组件`、`数据通道协议`。
 

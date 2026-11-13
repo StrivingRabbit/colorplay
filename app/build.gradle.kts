@@ -13,7 +13,7 @@ plugins {
  * 0.x 为实验阶段；**1.0.0 起为正式版**（1.0.0 → versionCode 10000，仍大于 0.2.19 的 219）。
  * 发布前只需改这一行。
  */
-val appVersionName = "1.2.38"
+val appVersionName = "0.1.0"
 val appVersionCode =
     appVersionName
         .split(".")
@@ -34,11 +34,11 @@ val keystoreProps =
 val hasReleaseKeystore = keystoreProps.getProperty("storeFile") != null
 
 android {
-    namespace = "io.github.shaonialife.carptocar"
+    namespace = "com.emxxme.colorplaynext"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "io.github.shaonialife.carptocar"
+        applicationId = "com.emxxme.colorplaynext"
         minSdk = 31
         targetSdk = 34
         versionCode = appVersionCode

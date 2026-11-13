@@ -7,7 +7,7 @@
         errorLine1="                AudioRecord"
         errorLine2="                ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/audio/AudioSender.kt"
+            file="src/main/java/com/emxxme/colorplaynext/audio/AudioSender.kt"
             line="182"
             column="17"/>
     </issue>
@@ -18,7 +18,7 @@
         errorLine1="            context"
         errorLine2="            ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/util/DeviceIdentity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/util/DeviceIdentity.kt"
             line="52"
             column="13"/>
     </issue>
@@ -29,7 +29,7 @@
         errorLine1="                adapter.listenUsingRfcommWithServiceRecord(SDP_NAME, IPHONE_IAP2_UUID),"
         errorLine2="                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/bt/Iap2BluetoothServer.kt"
+            file="src/main/java/com/emxxme/colorplaynext/bt/Iap2BluetoothServer.kt"
             line="75"
             column="17"/>
     </issue>
@@ -40,7 +40,7 @@
         errorLine1="            val sp = Class.forName(&quot;android.os.SystemProperties&quot;)"
         errorLine2="                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="774"
             column="22"/>
     </issue>
@@ -490,7 +490,7 @@
         errorLine1="                acquire()"
         errorLine2="                ~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/service/CarPlayService.kt"
+            file="src/main/java/com/emxxme/colorplaynext/service/CarPlayService.kt"
             line="34"
             column="17"/>
     </issue>
@@ -501,7 +501,7 @@
         errorLine1="        pager?.adapter?.notifyDataSetChanged()"
         errorLine2="        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/launcher/GridActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/launcher/GridActivity.kt"
             line="356"
             column="9"/>
     </issue>
@@ -531,7 +531,7 @@
         errorLine1="        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {"
         errorLine2="            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/service/CarPlayService.kt"
+            file="src/main/java/com/emxxme/colorplaynext/service/CarPlayService.kt"
             line="165"
             column="13"/>
     </issue>
@@ -549,7 +549,7 @@
         errorLine1="/**"
         errorLine2="^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/ui/ScreenDimmer.kt"
+            file="src/main/java/com/emxxme/colorplaynext/ui/ScreenDimmer.kt"
             line="16"
             column="1"/>
     </issue>
@@ -560,7 +560,7 @@
         errorLine1="    private var dimView: View? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/ui/ScreenDimmer.kt"
+            file="src/main/java/com/emxxme/colorplaynext/ui/ScreenDimmer.kt"
             line="38"
             column="5"/>
     </issue>
@@ -571,7 +571,7 @@
         errorLine1="    private var watchView: View? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/ui/ScreenDimmer.kt"
+            file="src/main/java/com/emxxme/colorplaynext/ui/ScreenDimmer.kt"
             line="39"
             column="5"/>
     </issue>
@@ -582,7 +582,7 @@
         errorLine1="    private var wifiConnector: com.lizhihua.carplaysender.net.WifiCarPlayConnector? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/com/emxxme/colorplaynext/SessionController.kt"
             line="75"
             column="5"/>
     </issue>
@@ -593,7 +593,7 @@
         errorLine1="    private var bluetoothServer: com.lizhihua.carplaysender.bt.Iap2BluetoothServer? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/com/emxxme/colorplaynext/SessionController.kt"
             line="76"
             column="5"/>
     </issue>
@@ -604,7 +604,7 @@
         errorLine1="    private var bluetoothClient: com.lizhihua.carplaysender.bt.Iap2BluetoothClient? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/com/emxxme/colorplaynext/SessionController.kt"
             line="77"
             column="5"/>
     </issue>
@@ -615,7 +615,7 @@
         errorLine1="    private var ctrlAdvertiser: com.lizhihua.carplaysender.net.CarPlayCtrlAdvertiser? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/com/emxxme/colorplaynext/SessionController.kt"
             line="78"
             column="5"/>
     </issue>
@@ -626,7 +626,7 @@
         errorLine1="    @Volatile"
         errorLine2="    ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/com/emxxme/colorplaynext/SessionController.kt"
             line="83"
             column="5"/>
     </issue>
@@ -637,7 +637,7 @@
         errorLine1="    @Volatile"
         errorLine2="    ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/com/emxxme/colorplaynext/SessionController.kt"
             line="86"
             column="5"/>
     </issue>
@@ -648,7 +648,7 @@
         errorLine1="    @Volatile"
         errorLine2="    ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/com/emxxme/colorplaynext/SessionController.kt"
             line="89"
             column="5"/>
     </issue>
@@ -1077,7 +1077,7 @@
         errorLine1="        logText.setOnTouchListener { v, event ->"
         errorLine2="        ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="336"
             column="9"/>
     </issue>
@@ -1088,7 +1088,7 @@
         errorLine1="        logText.setOnTouchListener { v, event ->"
         errorLine2="                                   ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="336"
             column="36"/>
     </issue>
@@ -1099,7 +1099,7 @@
         errorLine1="                setOnTouchListener { _, event ->"
         errorLine2="                                   ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/ui/ScreenDimmer.kt"
+            file="src/main/java/com/emxxme/colorplaynext/ui/ScreenDimmer.kt"
             line="185"
             column="36"/>
     </issue>
@@ -1110,7 +1110,7 @@
         errorLine1="            batteryText?.text = (if (charging) &quot;⚡&quot; else &quot;&quot;) + &quot;$percent%&quot;"
         errorLine2="                                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/launcher/DockActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/launcher/DockActivity.kt"
             line="245"
             column="33"/>
     </issue>
@@ -1121,7 +1121,7 @@
         errorLine1="            batteryText?.text = (if (charging) &quot;⚡&quot; else &quot;&quot;) + &quot;$percent%&quot;"
         errorLine2="                                                              ~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/launcher/DockActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/launcher/DockActivity.kt"
             line="245"
             column="63"/>
     </issue>
@@ -1132,7 +1132,7 @@
         errorLine1="                btDesc.text = &quot;已与 $bondedCount 台设备配对 · 连接自动回连&quot;"
         errorLine2="                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="750"
             column="31"/>
     </issue>
@@ -1143,7 +1143,7 @@
         errorLine1="        readyCount.text = &quot;$ready/3&quot;"
         errorLine2="                          ~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="768"
             column="27"/>
     </issue>
@@ -1154,7 +1154,7 @@
         errorLine1="        deviceSubtitle.text = &quot;${deviceName()} · ${if (ready) &quot;Shizuku 就绪&quot; else &quot;Shizuku 未就绪&quot;}&quot;"
         errorLine2="                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="795"
             column="31"/>
     </issue>
@@ -1165,7 +1165,7 @@
         errorLine1="                runOnUiThread { shellStateText.text = &quot;Shizuku 未就绪——shell 状态读取需要 Shizuku&quot; }"
         errorLine2="                                                       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="888"
             column="56"/>
     </issue>
@@ -1176,7 +1176,7 @@
         errorLine1="                runOnUiThread { shellStateText.text = &quot;Shizuku 未就绪——shell 复位需要 Shizuku&quot; }"
         errorLine2="                                                       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="1009"
             column="56"/>
     </issue>
@@ -1187,7 +1187,7 @@
         errorLine1="                shellStateText.text = &quot;复位结果：\n&quot; + results.joinToString(&quot;\n&quot;) +"
         errorLine2="                                      ~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="1039"
             column="39"/>
     </issue>
@@ -1198,7 +1198,7 @@
         errorLine1="                shellStateText.text = &quot;复位结果：\n&quot; + results.joinToString(&quot;\n&quot;) +"
         errorLine2="                                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="1039"
             column="39"/>
     </issue>
@@ -1209,7 +1209,7 @@
         errorLine1="                shellStateText.text = &quot;复位结果：\n&quot; + results.joinToString(&quot;\n&quot;) +"
         errorLine2="                                      ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="1039"
             column="39"/>
     </issue>
@@ -1220,7 +1220,7 @@
         errorLine1="                shellStateText.text = &quot;复位结果：\n&quot; + results.joinToString(&quot;\n&quot;) +"
         errorLine2="                                      ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="1039"
             column="39"/>
     </issue>
@@ -1231,7 +1231,7 @@
         errorLine1="                    &quot;\n残留虚拟屏: 释放 $released/${ids.size}（保留当前会话屏）\n&quot; +"
         errorLine2="                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="1040"
             column="21"/>
     </issue>
@@ -1242,7 +1242,7 @@
         errorLine1="                    &quot;提示：letterbox 调优会在下次连接时自动重新应用&quot;"
         errorLine2="                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/MainActivity.kt"
+            file="src/main/java/com/emxxme/colorplaynext/MainActivity.kt"
             line="1041"
             column="22"/>
     </issue>
