@@ -2,6 +2,7 @@ package com.emxxme.colorplaynext.util
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -42,5 +43,36 @@ class CarLifeEngineTest {
     fun candidatesMustStartWithPrimary() {
         assertEquals(CarLifeEngine.PRIMARY, CarLifeEngine.CANDIDATES.first())
         assertEquals(3, CarLifeEngine.CANDIDATES.size)
+    }
+
+    @Test
+    fun probeLineReportsPrimaryAndAbsentCandidates() {
+        val line =
+            CarLifeEngine.formatProbe(
+                listOf(
+                    CarLifeEngine.PRIMARY to null,
+                    "com.baidu.carlife.honor" to IllegalStateException("NameNotFoundException"),
+                    "com.baidu.carlife" to IllegalStateException("NameNotFoundException"),
+                ),
+            )
+        assertTrue(line.contains("detected=com.oplus.ocar"))
+        assertTrue(line.contains("display=ColorPlay (com.oplus.ocar)"))
+        assertTrue(line.contains("com.oplus.ocar=installed"))
+        assertTrue(line.contains("absent/IllegalStateException"))
+    }
+
+    @Test
+    fun probeLineDistinguishesQueryFailureFromNotInstalled() {
+        // 唯一自证通道必须能把「查询被拒/包不可见」和「装了别的引擎」区分开。
+        val line =
+            CarLifeEngine.formatProbe(
+                listOf(
+                    CarLifeEngine.PRIMARY to SecurityException("blocked"),
+                    "com.baidu.carlife.honor" to IllegalStateException("NameNotFoundException"),
+                ),
+            )
+        assertTrue(line.startsWith("detected=none"))
+        assertTrue(line.contains("absent/SecurityException"))
+        assertTrue(line.contains("absent/IllegalStateException"))
     }
 }

@@ -82,6 +82,7 @@ internal class CarLifeAudioSink(
     /**
      * 外部联动开关：音乐会话暂停时置 true（丢弃残留 PCM），恢复播放时置 false。
      */
+    @Synchronized
     fun setPlaybackPaused(paused: Boolean) {
         val changed = playbackPaused != paused
         playbackPaused = paused
@@ -177,6 +178,7 @@ internal class CarLifeAudioSink(
 
     @Synchronized
     fun stop() {
+        playbackPaused = false
         srcRate = 0
         srcChannels = 2
         packets = 0

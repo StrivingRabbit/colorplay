@@ -26,12 +26,43 @@ object CarLifeEngine {
             "com.baidu.carlife",
         )
 
-    /** 第一个已安装的候选引擎包名；都没装（或包不可见）返回 null。 */
-    fun firstInstalled(context: Context): String? {
+    /** 逐候选查询一次；null 错误 = 已安装。识别与诊断共用这一份结果，避免两处逻辑漂移。 */
+    private fun probeStates(context: Context): List<Pair<String, Throwable?>> {
         val pm = context.packageManager
-        return CANDIDATES.firstOrNull { pkg ->
-            runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess
+        return CANDIDATES.map { pkg ->
+            val err: Throwable? =
+                try {
+                    pm.getPackageInfo(pkg, 0)
+                    null
+                } catch (t: Exception) {
+                    t
+                }
+            pkg to err
         }
+    }
+
+    /** 第一个已安装的候选引擎包名；都没装（或包不可见）返回 null。 */
+    fun firstInstalled(context: Context): String? =
+        probeStates(context).firstOrNull { it.second == null }?.first
+
+    /**
+     * 一行诊断：装了哪个引擎 + 每个候选的查询结果。
+     *
+     * 与 [firstInstalled] 的差别：这里**区分「没装」与「查询失败」**——包不可见、
+     * PackageManager 抛异常时不能只报 detected=none，否则排查「接管的是 ColorPlay
+     * 还是荣耀」时没有证据。每个候选只查一次，且由 prewarm 在 CAS 短路之前调用。
+     */
+    fun probeLine(context: Context): String = formatProbe(probeStates(context))
+
+    /** 纯函数：把候选查询结果格式化，供 JVM 单测覆盖。null 错误 = 已安装。 */
+    internal fun formatProbe(states: List<Pair<String, Throwable?>>): String {
+        val found = states.firstOrNull { it.second == null }?.first
+        val detail =
+            states.joinToString(", ") { (pkg, err) ->
+                "$pkg=" + if (err == null) "installed" else "absent/${err.javaClass.simpleName}"
+            }
+        return "detected=${found ?: "none"} display=${displayNameOf(found) ?: "none"} [$detail]" +
+            "（劫持按 7240 端口接管，与包名无关）"
     }
 
     /** 日志/界面用的人类可读名；未知或未安装返回 null。不重复查 PackageManager。 */

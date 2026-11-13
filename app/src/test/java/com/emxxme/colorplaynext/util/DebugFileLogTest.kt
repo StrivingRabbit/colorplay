@@ -83,4 +83,27 @@ class DebugFileLogTest {
         assertTrue(slice.contains("previous generation line"))
         assertTrue(!slice.contains("old line"))
     }
+
+    @Test
+    fun threeGenerationsTakeNewestMarker() {
+        val text =
+            "[11:00] ${DebugFileLog.LEGACY_SESSION_MARKERS.first()}\ncarDeck line\n" +
+                "[12:00] ${DebugFileLog.LEGACY_SESSION_MARKERS.last()}\ncarPToCarL line\n" +
+                "[13:00] ${DebugFileLog.SESSION_MARKER}\ncurrent line\n"
+        val slice = DebugFileLog.currentSessionSlice(text)
+        assertTrue(slice.contains("current line"))
+        assertTrue(!slice.contains("carPToCarL line"))
+        assertTrue(!slice.contains("carDeck line"))
+    }
+
+    @Test
+    fun laterMarkerWinsEvenWhenGenerationsAreOutOfOrder() {
+        // 文件里若出现「新标记在前、旧标记在后」的异常顺序，仍按文件中最后一条标记切分。
+        val text =
+            "[13:00] ${DebugFileLog.SESSION_MARKER}\ncurrent line\n" +
+                "[14:00] ${DebugFileLog.LEGACY_SESSION_MARKERS.last()}\nlegacy line\n"
+        val slice = DebugFileLog.currentSessionSlice(text)
+        assertTrue(slice.contains("legacy line"))
+        assertTrue(!slice.contains("current line"))
+    }
 }

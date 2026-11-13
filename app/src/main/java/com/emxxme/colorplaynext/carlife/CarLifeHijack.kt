@@ -8,6 +8,7 @@ import com.emxxme.colorplaynext.video.VideoSender
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 「本地劫持原生 CarLife」总控 —— colorplay-next 的**默认画面/音频来源**。
@@ -121,6 +122,15 @@ object CarLifeHijack {
     private const val STALL_LOG_MILLIS = 8_000L
 
     private val running = AtomicBoolean(false)
+
+    /**
+     * 守候线程代次。stop() 递增，使「stop → 立刻 prewarm」时旧 worker 即使看到
+     * running 被新一代重新置 true，也会在下一个判定点退出，不再抢 7240 / 写全局状态。
+     */
+    private val generation = AtomicInteger(0)
+
+    /** 本代是否仍有效：worker / watchdog 的所有循环条件统一走这里。 */
+    private fun alive(myGen: Int): Boolean = running.get() && generation.get() == myGen
 
     /**
      * 向 CarLife 引擎申请的编码帧率（98311 的 fps 字段 + 98316 帧率变更）。
@@ -516,6 +526,10 @@ object CarLifeHijack {
         context: Context,
         log: (String) -> Unit,
     ): Boolean {
+        // 引擎识别是唯一自证通道，**必须放在 CAS 短路之前**：守候线程在跑时 prewarm
+        // 会直接 return，若识别只在 prewarmLocked 里，用户后装 ColorPlay 或首轮查询
+        // 失败后日志将永远停在 detected=none。调用频率很低（启动 / 手动点击）。
+        log("CARLIFE_ENGINE: " + CarLifeEngine.probeLine(context.applicationContext))
         // 原子抢占：App 启动与设置开关可能同时调用，只允许一个起守候线程。
         // 抢占后初始化若抛异常必须回滚：running 留在 true 会让后续 prewarm 一律短路返回
         // true，而守候线程根本没起来（永久黑屏、日志里也没有痕迹）。
@@ -537,14 +551,6 @@ object CarLifeHijack {
         logSink = log
         val appCtx = context.applicationContext
         appContext = appCtx
-        // 只记日志自证「装的是哪个引擎」：劫持走 7240 端口，不按包名挑选连接对象。
-        // 一次查询同时供 displayNameOf 使用，避免在启动路径上重复查 PackageManager。
-        val enginePkg = CarLifeEngine.firstInstalled(appCtx)
-        log(
-            "CARLIFE_ENGINE: detected=${enginePkg ?: "none"}" +
-                " display=${CarLifeEngine.displayNameOf(enginePkg) ?: "none"}" +
-                "（劫持按 7240 端口接管，与包名无关）",
-        )
         // 上次连过的车机画布：首轮 98311 就按它申请，引擎才有可能在建编码器时就用对尺寸
         // （详见 CarCanvasMemory 的说明）。没有缓存 = 首次连这台车，只能先用默认 1280×720。
         val cachedCanvas = CarCanvasMemory.last(context)
@@ -728,6 +734,7 @@ object CarLifeHijack {
 
     /** 完全停止（退出 App / 关闭开关）。 */
     fun stop() {
+        generation.incrementAndGet() // 先作废上一代，再置 running=false
         running.set(false)
         MediaSessionsState.removeListener(mediaPlaybackListener)
         sender = null
@@ -742,7 +749,12 @@ object CarLifeHijack {
         slot1Down = false
         multiActive = false
         multiMoves = 0
-        worker?.interrupt()
+        worker?.let { w ->
+            w.interrupt()
+            // 有限等待，避免旧 worker 在新一代起来后仍碰全局状态；超时即放弃，
+            // 代次守卫保证它随后自行退出。上限 300ms，防止在主线程无限阻塞。
+            runCatching { w.join(300) }
+        }
         worker = null
         logSink = null
         hasVideo = false
@@ -752,13 +764,33 @@ object CarLifeHijack {
             gop.clear()
             gopBytes = 0
         }
+        resetSessionState()
+    }
+
+    /**
+     * 清掉**引擎侧会话缓存**：换轮后旧的 SPS/PPS 与新 IDR 不匹配会花屏/黑屏。
+     *
+     * 注意 framesDelivered **不能清零**：SessionController 把它当跨会话累加基准
+     * （videoSessionFrameBase），清零会让「本次会话是否收到首帧」的差值判断失效。
+     * requestedW/H、viewW/H 是车机侧请求值，也不属于引擎缓存，一并保留。
+     */
+    private fun resetSessionState() {
+        spsPps = null
+        latestMediaInfo = null
+        engineAudioStopAt = 0L
+        screenReactivateNeeded = false
+        audioDroppedBytes = 0L
+        firstDeliverLogged = false
+        deliverWindowFrames = 0
+        deliverWindowBytes = 0
     }
 
     // ---- 后台主循环 ----
 
     private fun workerLoop() {
+        val myGen = generation.get()
         var announcedWait = false
-        while (running.get()) {
+        while (alive(myGen)) {
             // 2026-10-25 回滚：**不再自动拉起** CarLife 引擎。
             // 自动拉起（bindService / startForegroundService / CarlifeActivity）实测能让
             // 引擎起来并监听 7240，但拿不到荣耀的画面源——引擎只会把「荣耀车联 Powered by
@@ -774,7 +806,7 @@ object CarLifeHijack {
                             "（请打开 ColorPlay/Car+ 并进入「无线连接」监听态；荣耀车联同理，端口一开立即接管）",
                     )
                 }
-                sleep(1500)
+                if (!sleep(1500)) break // 被中断（stop）→ 退出本代，别让中断标志造成空转
                 continue
             }
             announcedWait = false
@@ -857,8 +889,8 @@ object CarLifeHijack {
                 logSink?.invoke("CARLIFE: 握手失败，2 秒后重试（确认 CarLife 停在「正在连接」）")
             }
             // 保持连接直到断开或停止
-            while (running.get() && hu.isRunning) {
-                sleep(500)
+            while (alive(myGen) && hu.isRunning) {
+                if (!sleep(500)) break
             }
             if (client === hu) client = null
             sink.stop()
@@ -866,7 +898,8 @@ object CarLifeHijack {
             naviSink.stop()
             if (ttsSink === naviSink) ttsSink = null
             hasVideo = false
-            if (running.get()) sleep(1500)
+            if (!alive(myGen)) break
+            if (!sleep(1500)) break
         }
     }
 
@@ -880,13 +913,14 @@ object CarLifeHijack {
      */
     private fun startSourceRestartWatchdog(hu: CarLifeHuClient) {
         val base = framesDelivered
+        val myGen = generation.get()
         Thread {
             try {
                 Thread.sleep(4_000)
             } catch (_: InterruptedException) {
                 return@Thread
             }
-            if (!running.get() || client !== hu || framesDelivered > base) return@Thread
+            if (!alive(myGen) || client !== hu || framesDelivered > base) return@Thread
             logSink?.invoke("CARLIFE: 源重启后 4 秒零帧——请求引擎重建编码器（约 1 秒后出 SPS+IDR）")
             hu.requestVideoReinit()
         }.apply { isDaemon = true }.start()
@@ -948,16 +982,17 @@ object CarLifeHijack {
      * ~1.25 秒，这里不会误报。真冻住的编码器一帧都没有，8 秒后照旧记一条。
      */
     private fun startStallWatchdog() {
+        val myGen = generation.get()
         Thread {
             var previous = frameSeq
             var lowRateSince = 0L
-            while (running.get()) {
+            while (alive(myGen)) {
                 try {
                     Thread.sleep(STALL_POLL_MILLIS)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
-                if (!running.get()) return@Thread
+                if (!alive(myGen)) return@Thread
                 val now = android.os.SystemClock.uptimeMillis()
                 val current = frameSeq
                 val delta = current - previous
@@ -1510,11 +1545,13 @@ object CarLifeHijack {
         false
     }
 
-    private fun sleep(ms: Long) {
+    /** 返回 false = 被中断；调用方必须退出本代循环，否则中断标志会让 sleep 立即抛、高频空转。 */
+    private fun sleep(ms: Long): Boolean =
         try {
             Thread.sleep(ms)
+            true
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+            false
         }
-    }
 }
