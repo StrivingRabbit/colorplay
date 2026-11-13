@@ -3,7 +3,7 @@ package com.emxxme.colorplaynext.util
 import android.content.Context
 
 /**
- * 本机 CarLife 引擎识别（colorplay-next 的合并点）。
+ * 本机 CarLife 引擎识别（ColorPlay Next 的合并点）。
  *
  * 架构：连接层是 CarPlay 协议（CarPToCarL 基线，手机冒充 iPhone），内容层调用本机
  * CarLife 引擎（优先 ColorPlay `com.oplus.ocar`）。**劫持本身走 127.0.0.1 的 7 个端口，

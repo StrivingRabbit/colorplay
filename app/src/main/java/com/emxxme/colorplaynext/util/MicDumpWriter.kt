@@ -12,7 +12,7 @@ import java.util.Locale
 /**
  * 把车机麦克风上行的 PCM 落成 wav，方便**人耳直接判断**「推过来的到底是人声、静音还是噪声」。
  *
- * 为什么落 `下载/colorPlay-next` 而不是应用私有目录：
+ * 为什么落 `下载/ColorPlay Next` 而不是应用私有目录：
  *  - 与 [LogExporter] 同一套约定，文件管理器里直接看得到、能点开播放；
  *  - 荣耀机是 release 包（`run-as` 不可用、`allowBackup=false`），`filesDir` 里拿不出来，
  *    而 `/sdcard/Download` 可以直接 `adb pull`。
@@ -21,7 +21,7 @@ import java.util.Locale
  * 写完清标记——避免文件管理器/媒体扫描到半截文件。
  */
 object MicDumpWriter {
-    private val RELATIVE_DIR = "${Environment.DIRECTORY_DOWNLOADS}/colorPlay-next"
+    private val RELATIVE_DIR = "${Environment.DIRECTORY_DOWNLOADS}/ColorPlay Next"
 
     /** 文件管理器里展示的绝对路径前缀（分区存储下即 /sdcard）。 */
     private const val DISPLAY_ROOT = "/storage/emulated/0"
@@ -43,7 +43,7 @@ object MicDumpWriter {
     ): String? {
         if (pcm.isEmpty()) return null
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val fileName = "colorPlay-next-mic-$stamp.wav"
+        val fileName = "ColorPlay Next-mic-$stamp.wav"
         val resolver = context.contentResolver
         val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val values =

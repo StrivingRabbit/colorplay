@@ -130,7 +130,7 @@ object SessionTrace {
         val dir = appDir ?: return
         val header =
             buildString {
-                appendLine("# colorPlay-next 连接失败报文快照")
+                appendLine("# ColorPlay Next 连接失败报文快照")
                 appendLine("# 时间: " + SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
                 appendLine("# 触发: $note")
                 appendLine("# 结束: $reason")

@@ -11,15 +11,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 「本地劫持原生 CarLife」总控 —— colorplay-next 的**默认画面/音频来源**。
+ * 「本地劫持原生 CarLife」总控 —— ColorPlay Next 的**默认画面/音频来源**。
  *
- * colorplay-next = CarPToCarL（CarPlay 协议传输）+ ColorPlay（本机 CarLife 引擎）：
+ * ColorPlay Next = CarPToCarL（CarPlay 协议传输）+ ColorPlay（本机 CarLife 引擎）：
  * 本模块冒充车机连上本机引擎（优先 `com.oplus.ocar`/ColorPlay，兼容荣耀车联），
  * 把它的 H.264 码流与 9240/9241 PCM 直通转发给 CarPlay 车机/盒子（不重编码）。
  *
  * 方向变更史（**别按旧注释理解当前状态**）：2026-10-24 一度改为「自绘桌面」并把本模块
  * 降级为 opt-in（v2 迁移），随后自绘桌面被移除、v3 迁移把劫持一次性改回默认开启。
- * **当前状态（colorplay-next 0.1.0）：本地劫持是唯一画面/音频来源，默认开启**
+ * **当前状态（ColorPlay Next 0.1.0）：本地劫持是唯一画面/音频来源，默认开启**
  * （见 isEnabled() 的默认值与下方 v3 迁移标记）；关掉 = 永远黑屏。
  * 三个 KEY_MIGRATED_* 只是老安装的一次性迁移标记，不是当前的开关逻辑。
  *
@@ -516,7 +516,7 @@ object CarLifeHijack {
     /**
      * 开始守候本机 CarLife 引擎（**不拉起任何应用**，也不需要视频会话）。
      *
-     * 只在后台轮询 7240：用户在引擎（colorplay-next 主目标 = ColorPlay/`com.oplus.ocar`，
+     * 只在后台轮询 7240：用户在引擎（ColorPlay Next 主目标 = ColorPlay/`com.oplus.ocar`，
      * 荣耀车联同样可用）里点「无线连接」后端口一开就被接管。
      * 可在 App 启动时调用；重复调用安全（已在跑返回 true，并发调用只有一个真正初始化）。
      * 初始化失败返回 false 并回滚全部状态；成功只代表「守候线程已启动」，

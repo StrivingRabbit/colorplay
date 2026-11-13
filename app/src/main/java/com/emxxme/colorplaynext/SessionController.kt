@@ -262,7 +262,7 @@ object SessionController {
      *
      * 打开后每轮会话：建音频流之前先绑一个本地 UDP 端口，把端口写进主音频 SETUP 的
      * `dataPort`（真 iPhone 要麦就是这个写法，不是另开 `input=true` 的流），
-     * 建流成功后由 [MicUplink] 收包、解密、把 PCM 落成 wav 到 `下载/colorPlay-next`。
+     * 建流成功后由 [MicUplink] 收包、解密、把 PCM 落成 wav 到 `下载/ColorPlay Next`。
      *
      * 验证内容只有一件：**车机到底推不推**。日志看 `MIC: …`，wav 用耳朵听。
      * 通了之后再谈「灌进 CarLife 9242」——那一步引擎认不认注入还是未知。

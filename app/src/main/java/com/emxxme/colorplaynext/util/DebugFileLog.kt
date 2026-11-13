@@ -22,10 +22,10 @@ object DebugFileLog {
      * 历史轮次的日志会把真正有用的部分淹没——导出默认只取最后一条标记之后的内容。
      * 标记本身写进文件而不是只记内存偏移：文件可能被 2MB 截断，偏移会失效。
      */
-    const val SESSION_MARKER = "===== colorPlay-next 进程启动（本次日志起点）====="
+    const val SESSION_MARKER = "===== ColorPlay Next 进程启动（本次日志起点）====="
 
     /**
-     * 历代启动标记（CarDeck → CarPToCarL → colorPlay-next）。**故意保留旧字符串**：
+     * 历代启动标记（CarDeck → CarPToCarL → colorPlay-next → ColorPlay Next）。**故意保留旧字符串**：
      * 设备上或用户导入的文件里可能存着前两代写的日志，只认新名会退化成
      * 「无标记 = 返回全文」，导出历史日志时反而多出大量无关内容。
      * 列表顺序无关：[currentSessionSlice] 取文件中下标最靠后的那条。
@@ -34,6 +34,7 @@ object DebugFileLog {
         listOf(
             "===== CarDeck 进程启动（本次日志起点）=====",
             "===== CarPToCarL 进程启动（本次日志起点）=====",
+            "===== colorPlay-next 进程启动（本次日志起点）=====",
         )
 
     /**

@@ -77,10 +77,20 @@ class DebugFileLogTest {
     fun carPToCarLMarkerStillSlices() {
         // 上一代（CarPToCarL 1.2.38）写下的日志：本分支改名后也必须能按会话切开，
         // 否则历史轮次的日志会整段混进导出。
-        val marker = DebugFileLog.LEGACY_SESSION_MARKERS.last()
+        val marker = DebugFileLog.LEGACY_SESSION_MARKERS[1]
         val text = "old line\n[12:00:00.000] $marker\nprevious generation line\n"
         val slice = DebugFileLog.currentSessionSlice(text)
         assertTrue(slice.contains("previous generation line"))
+        assertTrue(!slice.contains("old line"))
+    }
+
+    @Test
+    fun intermediateNameMarkerStillSlices() {
+        // r2/r3 中间重建包（显示名 colorPlay-next）写过的日志也要能按会话切开。
+        val marker = DebugFileLog.LEGACY_SESSION_MARKERS.last()
+        val text = "old line\n[12:00:00.000] $marker\nintermediate line\n"
+        val slice = DebugFileLog.currentSessionSlice(text)
+        assertTrue(slice.contains("intermediate line"))
         assertTrue(!slice.contains("old line"))
     }
 

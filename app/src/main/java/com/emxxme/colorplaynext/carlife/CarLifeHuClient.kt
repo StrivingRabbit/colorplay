@@ -12,7 +12,7 @@ import com.emxxme.colorplaynext.util.LogThrottle
 /**
  * 本机 CarLife **车机端（HU）** 客户端。
  *
- * 手机上的 CarLife 引擎（colorplay-next 主目标 `com.oplus.ocar`/ColorPlay，荣耀
+ * 手机上的 CarLife 引擎（ColorPlay Next 主目标 `com.oplus.ocar`/ColorPlay，荣耀
  * `com.baidu.carlife.honor` 等同样适用）在「无线连接」态会监听 7 个
  * TCP 端口。本类从 **127.0.0.1** 连上去扮演车机，完成握手后即可收到手机推送的
  * H.264 码流——这就是「本地劫持原生 CarLife」的数据面。

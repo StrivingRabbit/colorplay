@@ -1,8 +1,8 @@
-# colorPlay-next — CarPlay 协议 + 本机 ColorPlay 引擎（实验分支）
+# ColorPlay Next — CarPlay 协议 + 本机 ColorPlay 引擎（实验分支）
 
 > **本分支（colorplay-next）与上游 CarPToCarL 的关系**：代码基线 = 上游
 > [jjuugk/CarPToCarL](https://github.com/jjuugk/CarPToCarL) `1.2.38`（MIT © 2026 lizhihua），
-> 改名 colorPlay-next（包名 `com.emxxme.colorplaynext`），并把本机 CarLife 引擎主目标
+> 改名 ColorPlay Next（包名 `com.emxxme.colorplaynext`），并把本机 CarLife 引擎主目标
 > 从荣耀车联（`com.baidu.carlife.honor`）换成 **ColorPlay（OPPO/一加 Car+，
 > `com.oplus.ocar`）**——见 `util/CarLifeEngine.kt`。连接层永远是 CarPlay 协议
 > （手机冒充 iPhone），内容层调用手机上的 CarLife 引擎，符合「盒子只有 CarPlay」的约束。
@@ -16,7 +16,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 应用名 / 包名 | `colorPlay-next` / `com.emxxme.colorplaynext` |
+| 应用名 / 包名 | `ColorPlay Next` / `com.emxxme.colorplaynext` |
 | 版本 | `0.1.0` / versionCode `100`（0.x = 实验阶段） |
 | 代码基线 | 上游 CarPToCarL `1.2.38` |
 | 画面 / 音频来源 | 本地劫持 CarLife 引擎（v3 起默认开启、唯一来源），优先 ColorPlay `com.oplus.ocar` |
@@ -52,7 +52,7 @@
 ## 立即下载
 
 > ⚠️ **本节是上游存档**：下面链接指向上游 CarPToCarL 1.2.38 的 APK，包名与签名都与本分支
-> 不同，**不要拿它当 colorPlay-next 安装**，也不要用它覆盖安装本分支的包。
+> 不同，**不要拿它当 ColorPlay Next 安装**，也不要用它覆盖安装本分支的包。
 
 **最新正式版**（免编译，直接装）：
 
@@ -98,7 +98,7 @@
 **参考了它的 iAP2 / AirPlay 协议实现、密码学封装、蓝牙链路与工程骨架**；按其 MIT 许可，
 版权与许可声明已保留在 [NOTICE](NOTICE) 第 0 节。上游 1.2.38 仍可见的历史命名
 （日志目录 `下载/CarDeck`、进程启动行 `CarDeck`）沿用自参考对象；**本分支已统一为
-`下载/colorPlay-next` 与 `colorPlay-next` 进程启动行**，旧标记只在读取历史日志时兼容，
+`下载/ColorPlay Next` 与 `ColorPlay Next` 进程启动行**，旧标记只在读取历史日志时兼容，
 不代表依赖该应用。
 
 两者真正的区别在**画面来源**：
@@ -851,7 +851,7 @@ app/src/main/aidl/com/emxxme/colorplaynext/input/ICarInput.aidl
   > 结论先写在这里：**开源可以继续；收费只做「赞助 / 技术支持」，不要把 APK 或订阅当商品卖。**
   > 卖软件会让「被要求下架」升级为「可主张赔偿」，而 MFi 认证与 iAP2 协议这两块，
   > 本项目的 MIT 授权一点都不覆盖。
-- 应用名为 **colorPlay-next**（上游存档段落里的 CarPToCarL 是历史名），**不含**任何第三方商标；已配对的真车 / 电脑名称一律不写进仓库
+- 应用名为 **ColorPlay Next**（上游存档段落里的 CarPToCarL 是历史名），**不含**任何第三方商标；已配对的真车 / 电脑名称一律不写进仓库
   （文档与测试里是 `Audi_MMI_0000` / `AA:BB:CC:DD:EE:FF` 这类占位值）。
 - 「CarPlay」「AirPlay」「CarLife」「MMI」「MagicOS」均为其权利人的商标，文中出现仅作
   **描述性引用**，不代表任何关联、授权或认证。

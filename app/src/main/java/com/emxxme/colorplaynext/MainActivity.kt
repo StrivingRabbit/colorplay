@@ -467,7 +467,7 @@ class MainActivity : AppCompatActivity() {
      *
      * 权限这里只调用一次 [connectionPermissionLauncher]：以前是「先申请蓝牙权限、
      * 授权后再申请 WLAN 权限」两段接力，于是用户会连着看到两个内容几乎一样的系统框
-     * （都带应用名），看起来就像「一直提示要与 colorPlay-next 配合的设备」。
+     * （都带应用名），看起来就像「一直提示要与 ColorPlay Next 配合的设备」。
      */
     private fun ensureBluetoothReady(onReady: () -> Unit) {
         // 体检先落日志：它是**唯一**在「被权限拦住、根本没走到连接流程」时也会执行的位置，
@@ -561,7 +561,7 @@ class MainActivity : AppCompatActivity() {
      * connectionPermissionLauncher（一次请求，系统只弹一个「附近的设备」框），
      * 位置服务检查上移进 ensureBluetoothReady()。原因是旧结构在首次连接时会
      * 依次弹「蓝牙」「附近的 WLAN 设备」「通知」三个系统框，用户体感就是
-     * 「一直提示要与 colorPlay-next 配合的设备」。
+     * 「一直提示要与 ColorPlay Next 配合的设备」。
      */
 
     /**
@@ -1273,7 +1273,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("colorPlay-next 日志", text))
+            clipboard.setPrimaryClip(ClipData.newPlainText("ColorPlay Next 日志", text))
             snack("已复制 ${text.length} 字符日志")
         }
         findViewById<ImageView>(R.id.btnExportLog).setOnClickListener { exportLogFile() }
@@ -1320,7 +1320,7 @@ class MainActivity : AppCompatActivity() {
 
         // 版本号走运行时读取：BuildConfig.VERSION_NAME 会被 Kotlin 折叠成字面量，
         // 改版本号后增量编译不重编本类时，日志会印上一版的号（1.2.13 踩过一次）。
-        log("colorPlay-next ${AppVersion.nameWithTag(this)}（画面=本地劫持 CarLife · 音频=PCM 直通）就绪")
+        log("ColorPlay Next ${AppVersion.nameWithTag(this)}（画面=本地劫持 CarLife · 音频=PCM 直通）就绪")
         log("真车：与车机蓝牙配对 + 手机加入车机热点 -> 点「启动连接」（自动主动连入车机）")
         log("测试台：两台手机蓝牙配对 -> 备用机跑 xcertplay 无线模式 -> 点「启动连接」等待回连")
         // 接收端（WinPlay 等）按真实蓝牙地址过滤设备：解析不到就等于注定 SETUP 403，
@@ -2412,7 +2412,7 @@ class MainActivity : AppCompatActivity() {
     private fun sh(cmd: String): String = shExec(cmd).output
 
     /**
-     * 导出日志到「下载/colorPlay-next/」并弹窗告知位置。
+     * 导出日志到「下载/ColorPlay Next/」并弹窗告知位置。
      */
     private fun exportLogFile(scope: LogExporter.Scope = LogExporter.Scope.CURRENT_SESSION) {
         snack(if (scope == LogExporter.Scope.ALL) "正在导出全部日志…" else "正在导出本次启动的日志…")
@@ -2438,7 +2438,7 @@ class MainActivity : AppCompatActivity() {
                     message =
                         "文件位置：\n${result.displayPath}\n\n" +
                             "大小：${formatBytes(result.bytes)}\n$scopeNote\n\n" +
-                            "可在「文件管理 → 下载 → colorPlay-next」中找到，也可直接分享给开发者排查问题。",
+                            "可在「文件管理 → 下载 → ColorPlay Next」中找到，也可直接分享给开发者排查问题。",
                     actions =
                         listOf(
                             DarkMessageDialog.Action("打开文件", DarkMessageDialog.Emphasis.PRIMARY) {
@@ -2510,7 +2510,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
-        snack("请到「文件管理 → 下载 → colorPlay-next」查看", 5_000L)
+        snack("请到「文件管理 → 下载 → ColorPlay Next」查看", 5_000L)
     }
 
     /** 用系统默认应用打开（多数 ROM 会落到文件管理器 / 文本查看器预览）。 */
@@ -2524,7 +2524,7 @@ class MainActivity : AppCompatActivity() {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         if (runCatching { startActivity(view) }.isSuccess) return
-        // 无文本查看器时退到「文件管理器」：DocumentsUI 的内部存储根（用户按路径进 下载/colorPlay-next）
+        // 无文本查看器时退到「文件管理器」：DocumentsUI 的内部存储根（用户按路径进 下载/ColorPlay Next）
         val storageRoot =
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(

@@ -1,4 +1,4 @@
-colorPlay-next — Third-Party Notices
+ColorPlay Next — Third-Party Notices
 ================================
 
 This file lists the third-party components distributed inside the application
@@ -24,7 +24,7 @@ does not apply to them.
   Historical names (CarDeck in older builds, CarPToCarL in upstream 1.2.38)
   survive only in legacy log files and in one CarLife wire-protocol field (the
   98386 HU identifier, kept unchanged for interoperability). This branch is
-  named "colorPlay-next": app label, log directory "Download/colorPlay-next" and
+  named "ColorPlay Next": app label, log directory "Download/ColorPlay Next" and
   process-start line all use that name. None of this indicates a runtime
   dependency on the CarDeck application.
 
