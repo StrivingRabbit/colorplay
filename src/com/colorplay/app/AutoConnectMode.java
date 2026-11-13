@@ -140,7 +140,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.14";
+    public static final String BUILD_REV = "1.0.4-beta.15";
 
     private static final String TAG = "AutoConnectMode";
 
@@ -716,6 +716,57 @@ public final class AutoConnectMode {
      */
     public static void guard(Context c, String addr, String reason) {
         startGuard(c, addr, reason);
+    }
+
+    /**
+     * 系统冻结（进程被挂起数秒以上）之后的一次性补偿，由 SessionGuard 的
+     * {@code MAIN_LOOP_GAP} 检测调用。CarPToCarL 的冻结恢复文档强调：
+     * 「只观测不够，必须主动补偿一次」——进程被 Doze/冻结挂起时，后台服务
+     * 的监听或守护可能已经错过「车机来了又走」的窗口，而主线程 Handler 上的
+     * 守护任务被一并推迟，醒来后没人再发起连接，用户看到的就只有「连接不上」。
+     *
+     * <p>这里只做「重新武装」：自动连接开关、已保存地址、同意、链路与就绪
+     * 三态、用户断开静默期全部满足时才把守护重新挂上，之后的补发仍走
+     * {@link #guardTick} 自己的三态判定与退避。不满足任何一条就静默返回，
+     * 绝不比 onResume 路径多发出一枪。</p>
+     */
+    public static void resumeAfterFreeze(Context c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            if (isGuarding()) {
+                /* 守护本来就在跑：主线程解冻后它会自己继续 tick，无需重复武装。 */
+                return;
+            }
+            SharedPreferences p = prefs(c);
+            if (!p.getBoolean(KEY_AUTO, false)) {
+                return;
+            }
+            String addr = p.getString(KEY_ADDR, null);
+            if (addr == null || addr.length() == 0) {
+                return;
+            }
+            if (!consentAccepted(c)) {
+                return;
+            }
+            /* 用户刚主动断开、车机在冷启动：这一刻补发必然超时（17:18 日志
+               16 次全败），还干扰车机自己的恢复。静默期内不许动。 */
+            if (recoveringFromUserStop(c)) {
+                return;
+            }
+            /* 链路/就绪探测不到也算「不满足」：三态语义是查不到只等待、不补发，
+               这里连守护都不该武装，避免它每 4 秒撞一次反射。 */
+            if (linkState() != LINK_DOWN) {
+                return;
+            }
+            if (readyState() != LINK_DOWN) {
+                return;
+            }
+            startGuard(c, addr, "freeze-recovery");
+        } catch (Throwable t) {
+            /* 补偿失败不影响主流程：下一次 onResume / 广播 / 守护 tick 仍在。 */
+        }
     }
 
     /** 守护是否正在跑。{@code Dashboard} 用它决定这一轮要不要让位。 */

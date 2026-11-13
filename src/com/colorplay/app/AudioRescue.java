@@ -99,13 +99,23 @@ public final class AudioRescue {
     private static final long HEALTHY_RESET_MS = 60000L;
 
     /**
-     * 音频管线停滞（发送线程卡死）独立重建的冷却时长。
+     * 音频管线停滞（发送线程卡死）独立重建的冷却退避（毫秒）。
      *
      * <p>pipeline_stall 是「采集源有 PCM、但发送线程不再取帧」的硬故障信号，
-     * 必须立即重建，不能跟共享重试链抢 chains/pending 配额。冷却只是防止
-     * 重建后立刻又卡死时无限重建。</p>
+     * 必须立即重建，不能跟共享重试链抢 chains/pending 配额。但「重建了也没用」
+     * 的场景若按固定 30 秒无限重建，等于每 30 秒拆一次正在出声的音频会话——
+     * 本类历史上就有「重试被拒 -> 被拒日志再次触发重试」的自激教训。
+     * 所以冷却按 30/60/120 秒逐档退避，单会话最多 3 次；任何一次收到
+     * 「包数在增长」都会在 {@link #onFlow} 里把计数清零，会话结束也会清零。</p>
      */
-    private static final long PIPELINE_RESCUE_COOLDOWN_MS = 30000L;
+    private static final long[] PIPELINE_RESCUE_MS = {30000L, 60000L, 120000L};
+
+    /**
+     * 两次真正发出 {@code z9()} 重建的最小间隔：防止「重试链的工作线程」与
+     * 「管线停滞救援线程」在同一时刻对同一个会话各建一次音频会话，
+     * 后建的 socket 会把先建的覆盖，观感就是重建后反而没声。
+     */
+    private static final long REBUILD_MUTEX_MS = 5000L;
 
     private static final Handler HANDLER = new Handler(Looper.getMainLooper());
 
@@ -151,6 +161,14 @@ public final class AudioRescue {
     private static long lastResumeSentAt;
     private static long healthySinceAt;
     private static long lastPipelineRescueAt;
+
+    /* ---- 重建互斥与跨会话代次（volatile：在工作线程里读） ---- */
+    /** 最近一次真正发出 {@code z9()} 重建的时刻；0 = 本进程还没重建过。 */
+    private static volatile long rebuildIssuedAt;
+    /** 本会话内已用掉的管线停滞救援次数（对 {@link #PIPELINE_RESCUE_MS} 取档）。 */
+    private static volatile int pipelineRescues;
+    /** 会话代次：会话结束即 +1，上一会话仍在飞行中的救援线程据此安静退出。 */
+    private static volatile int sessionGeneration;
 
     /* ---- 服务实例（仅用于调用重建桥接，弱引用避免泄漏） ---- */
     private static java.lang.ref.WeakReference<Object> svcRef;
@@ -267,6 +285,10 @@ public final class AudioRescue {
         SessionGuard.onSessionEnd();
         AudioDiag.onSessionEnd();
         HidIap2.onSessionEnd();
+        /* 代次 +1：上一会话还在飞行中的救援线程（step / pipeline rescue 的
+           工作线程）拿着旧代次，执行时发现代次变了就安静退出，绝不对新会话
+           动 z9()——否则旧会话的救援会拆掉新会话刚建立好的音频。 */
+        sessionGeneration++;
         reset();
     }
 
@@ -407,6 +429,8 @@ public final class AudioRescue {
             stallCount = 0;
             stallReported = false;
             stallSinceAt = 0L;
+            /* 包数在增长 = 管线真的活了：管线停滞救援的退避档位清零。 */
+            pipelineRescues = 0;
             if (healthySinceAt == 0L) {
                 healthySinceAt = now;
             } else if (now - healthySinceAt >= HEALTHY_RESET_MS) {
@@ -600,6 +624,7 @@ public final class AudioRescue {
         final String reason;
         final long packets;
         final int stuck;
+        final int gen;
         synchronized (AudioRescue.class) {
             c = appCtx;
             if (c == null) {
@@ -624,14 +649,38 @@ public final class AudioRescue {
             packets = lastPackets;
             stuck = stuckWindows;
             svc = svcRef == null ? null : svcRef.get();
+            gen = sessionGeneration;
         }
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 /* 发送失败会 close() 会话，仅发「恢复音频」只会得到 SOURCE_NOT_READY，
                    所以先重建会话、再申请音频资源，顺序不能反。 */
-                boolean rebuilt = rebuild && callRebuild(svc, rate, channels, bits);
-                boolean sent = sendResume(c);
+                boolean rebuilt = false;
+                if (gen == sessionGeneration) {
+                    long now = SystemClock.elapsedRealtime();
+                    /* 与管线停滞救援互斥：5 秒内已经有人重建过（另一条路径或
+                       上一轮重试），这次就不再拆建会话，只走 sendResume。
+                       不互斥的话两条线程各建一次音频会话，后建的 socket
+                       覆盖先建的，重建后反而没声。 */
+                    if (rebuild
+                            && !(rebuildIssuedAt > 0
+                                 && now - rebuildIssuedAt < REBUILD_MUTEX_MS)) {
+                        rebuilt = callRebuild(svc, rate, channels, bits);
+                        if (rebuilt) {
+                            rebuildIssuedAt = now;
+                        }
+                    }
+                }
+                boolean sent = gen == sessionGeneration && sendResume(c);
+                if (gen != sessionGeneration) {
+                    /* 会话已经换过代：什么都不该发，只留一行可查的痕迹。 */
+                    synchronized (AudioRescue.class) {
+                        pushOutbox("AUDIO_RESCUE_ATTEMPT n=" + n + "/" + RETRY_MS.length
+                                + " note=superseded-by-session-change reason=" + reason);
+                    }
+                    return;
+                }
                 finish(n, reason, rebuilt, sent, rate, channels, bits, packets, stuck);
             }
         }, "ocarplay-audio-rescue");
@@ -684,6 +733,15 @@ public final class AudioRescue {
      * {@link #step()} 那样先用 {@link #needsRebuild()} 判断——管线停滞本身就
      * 等价于「现有会话不可用」。调用方是 synchronized 的 onLog，冷却状态的
      * 读写已在同一把锁内。</p>
+     *
+     * <p>1.0.4-beta.15 起加了三道护栏（对齐 CarPToCarL 的音频通道看门狗）：</p>
+     * <ul>
+     *   <li>会话已结束（{@code isRunning} 为 false）不再重建，避免对新会话开火；</li>
+     *   <li>与重试链的 {@code z9()} 用 {@link #REBUILD_MUTEX_MS} 互斥，两条路径
+     *       不会同时各建一次音频会话；</li>
+     *   <li>冷却按 {@link #PIPELINE_RESCUE_MS} 30/60/120 秒退避，单会话最多 3 次，
+     *       防「重建了也没用」的自激风暴。</li>
+     * </ul>
      */
     private static void rescuePipelineStall() {
         final Context c = appCtx;
@@ -691,15 +749,43 @@ public final class AudioRescue {
         if (c == null || svc == null) {
             return;
         }
+        /* 会话已经结束的话，z9() 会建在一个不存在的会话上；而且此刻多半
+           新会话正在建立，重建会直接拆掉新会话刚建立好的音频。 */
+        if (!isRunning(c)) {
+            reset();
+            return;
+        }
         long now = SystemClock.elapsedRealtime();
+        /* 重试链正在跑、且它的 reason 本来就会重建会话：让它先动，这里不再叠加，
+           否则「链第一次尝试」与「本救援」几乎同时各建一次音频会话。 */
+        if (pending && needsRebuild()) {
+            return;
+        }
+        /* 5 秒内已经有人重建过（重试链的线程或本路径上一轮），不叠加第二次。 */
+        if (rebuildIssuedAt > 0 && now - rebuildIssuedAt < REBUILD_MUTEX_MS) {
+            return;
+        }
+        int n = pipelineRescues;
+        if (n >= PIPELINE_RESCUE_MS.length) {
+            /* 单会话 3 次都用完还不好：不再拆建。收到包数增长后 onFlow() 会清零，
+               会话结束也会清零，不会永久锁死下一次故障。 */
+            return;
+        }
         // lastPipelineRescueAt == 0 表示本进程从未救援过。elapsedRealtime() 从开机
         // 起算，开机 30 秒内它本身就小于冷却值；不加 >0 判断会把开机阶段首次
         // 管线停滞误当成「冷却中」直接吞掉（恰恰是上车时最需要救援的时段）。
-        if (lastPipelineRescueAt > 0 && now - lastPipelineRescueAt < PIPELINE_RESCUE_COOLDOWN_MS) {
+        if (lastPipelineRescueAt > 0 && now - lastPipelineRescueAt < PIPELINE_RESCUE_MS[n]) {
             return;
         }
         // 冷却标记必须放在前置条件都满足之后，否则 svc 不可用时也会白占 30 秒。
         lastPipelineRescueAt = now;
+        pipelineRescues = n + 1;
+        /* 救援已发出：清掉停滞标记，让「重建后仍在卡死」能重新报出，好让上面
+           的退避档位真正生效（否则 reported 不撤，退避表永远不会被走到）。 */
+        pipelineStallAt = 0L;
+        pipelineStallReported = false;
+        final int attempt = n + 1;
+        final int gen = sessionGeneration;
         final int rate = fmtRate;
         final int channels = fmtChannels;
         final int bits = fmtBits;
@@ -708,15 +794,25 @@ public final class AudioRescue {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                boolean rebuilt = callRebuild(svc, rate, channels, bits);
-                boolean sent = sendResume(c);
+                boolean rebuilt = false;
+                if (gen == sessionGeneration) {
+                    rebuilt = callRebuild(svc, rate, channels, bits);
+                    if (rebuilt) {
+                        rebuildIssuedAt = SystemClock.elapsedRealtime();
+                    }
+                }
+                boolean sent = gen == sessionGeneration && sendResume(c);
                 synchronized (AudioRescue.class) {
-                    pushOutbox("AUDIO_RESCUE_ATTEMPT n=1/1 reason=pipeline_stall"
+                    pushOutbox("AUDIO_RESCUE_ATTEMPT n=" + attempt
+                            + "/" + PIPELINE_RESCUE_MS.length
+                            + " reason=pipeline_stall"
                             + " rebuilt=" + rebuilt
                             + " resume_sent=" + sent
                             + " fmt=" + rate + "/" + channels + "/" + bits
                             + " packets_total=" + packets
-                            + " stuck_windows=" + stuck);
+                            + " stuck_windows=" + stuck
+                            + (gen == sessionGeneration
+                                    ? "" : " note=superseded-by-session-change"));
                 }
             }
         }, "ocarplay-audio-pipeline-rescue");
@@ -888,6 +984,10 @@ public final class AudioRescue {
         pipelineStallAt = 0L;
         pipelineStallReported = false;
         lastPipelineRescueAt = 0L;  // 0 = 从未救援，配合 rescuePipelineStall 的 >0 判断
+        pipelineRescues = 0;
+        rebuildIssuedAt = 0L;
+        /* sessionGeneration 不清零：它是单调代次，onSessionEnd() 里已经 +1，
+           还在飞行中的旧救援线程靠它识别「会话换过了」。 */
         priorityLogged = false;
         troubleSeen = false;
         stateCleared = false;

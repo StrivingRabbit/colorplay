@@ -476,6 +476,15 @@ public final class SessionGuard {
                 if (tickGap >= FREEZE_GAP_MS) {
                     emit("MAIN_LOOP_GAP gap_ms=" + tickGap
                             + " 疑似系统冻结/进程被挂起，非 ColorPlay 协议问题");
+                    /* 观测之外主动补偿一次（CarPToCarL 冻结恢复的教训：进程被
+                       挂起后，监听/守护可能已经错过「车机来了又走」的窗口，只
+                       记日志的话醒来后没人再发起连接）。只在「会话没在跑」时做：
+                       会话在跑时协议栈会自行恢复，额外武装守护只会对正常会话
+                       补发 START。resumeAfterFreeze 自己会做全量前置检查
+                       （开关/地址/同意/三态/静默期），不满足就静默返回。 */
+                    if (!sInSession && sCtx != null) {
+                        AutoConnectMode.resumeAfterFreeze(sCtx);
+                    }
                 }
 
                 /* 以下两项必须放在 !sInSession 之前：失败快照和音乐兜底恰恰发生在

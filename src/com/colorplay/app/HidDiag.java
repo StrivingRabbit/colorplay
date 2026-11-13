@@ -33,8 +33,14 @@ public final class HidDiag {
      * 诊断总开关。1.0.4 正式基线为 false；1.0.4-beta.1 起开启，用于继续采集
      * 原车方向盘按键数据——诊断包不再另起 hid-diag 分支，统一走 beta 版本号。
      * 探针代码与三处 smali 调用长期保留在基线里（零行为改动）。
+     *
+     * <p><b>1.0.4-beta.15（2026-11-13）起用户拍板关闭</b>：每个 /command 的
+     * 全量 flatten() 是热路径上最大的单点 CPU 开销，车机指令密集时会抢
+     * 音频线程的调度预算，可能加剧声音卡顿。iDrive 旋钮数据采集随之一并
+     * 暂停（该功能本来就还没实现，只损失诊断数据）；需要再采时置回 true
+     * 重新构建即可，三处 smali 调用点不用动。</p>
      */
-    private static final boolean ENABLED = true;
+    private static final boolean ENABLED = false;
 
     private static final String TAG = "HidDiag";
     /** 单行日志上限；关键字段一律前置，被截断的只会是尾部那张完整 Map。 */
