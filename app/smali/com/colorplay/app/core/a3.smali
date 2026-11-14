@@ -5248,6 +5248,8 @@
     # ColorPlay 1.0.4-beta.15：挑战签名不通过时的兼容放行。
     # 只在「证书指纹此前已通过校验并被记住」（B0=0，非首次使用）时允许继续；
     # 首次使用、指纹不符、证书解析失败一律走下面的原逻辑拒绝。
+    # RSA 与 EC 都会走到这个分支（MfiVerify 只接管 RSA 那一路），所以这条放行
+    # 对两种算法都生效——写文档时不要说成「只对 RSA」。
     # 放行会写一行 MFI_KEY_POSSESSION_UNVERIFIED_PINNED_ACCEPT，导出日志可见。
     iget-boolean v2, p0, Lcom/colorplay/app/core/a3;->B0:Z
 

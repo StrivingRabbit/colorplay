@@ -45,6 +45,10 @@ public final class MfiVerify {
      * 首次使用、指纹不匹配、证书解析失败一律照旧拒绝。开启后日志会写
      * {@code MFI_KEY_POSSESSION_UNVERIFIED_PINNED_ACCEPT}，能在导出日志里一眼看到。
      * 要恢复严格模式，把它改成 {@code false} 重建即可。</p>
+     *
+     * <p><b>范围不止 RSA</b>：放行钩子挂在 {@code a3.a0()} 的「签名不通过」
+     * 分支上，EC 证书的原生验签失败同样会走到那里。本类只决定 RSA 那一路的
+     * 结论，但这条开关的生效范围是两种算法 —— 文档里不要写成「只对 RSA 放行」。</p>
      */
     private static final boolean ALLOW_PINNED_ACCEPT = true;
 
@@ -152,7 +156,12 @@ public final class MfiVerify {
     }
 
     private static int match(byte[] em, int off, byte[] challenge) throws Exception {
-        if (matchAt(em, off, DI_SHA1, challenge)) {
+        /* 变体 0 必须与原实现逐字节一致：{@code m5.j()} 是把
+           {@code DigestInfo(SHA-1)} 与挑战值的<b>前 20 字节</b>拼成 35 字节
+           （{@code arraycopy(...,0x14)}）再比较。RSA 分支的挑战值本身就是
+           {@code SecureRandom.nextBytes(new byte[20])}，所以正常情况下两者
+           相同；显式截断只是让「挑战值超过 20 字节」时也不偏离原语义。 */
+        if (matchAt(em, off, DI_SHA1, first20(challenge))) {
             return 0;
         }
         byte[] h1 = MessageDigest.getInstance("SHA-1").digest(challenge);
@@ -166,8 +175,17 @@ public final class MfiVerify {
         return -1;
     }
 
-    private static boolean matchAt(byte[] em, int off, byte[] prefix, byte[] tail) {
-        if (em == null || prefix == null || tail == null) {
+    /** 挑战值的前 20 字节（原实现只比对这么多，见 {@link #match}）。 */
+    private static byte[] first20(byte[] b) {
+        if (b == null || b.length <= 20) {
+            return b;
+        }
+        byte[] out = new byte[20];
+        System.arraycopy(b, 0, out, 0, 20);
+        return out;
+    }
+
+    private static boolean matchAt(byte[] em, int off, byte[] prefix, byte[] tail) {        if (em == null || prefix == null || tail == null) {
             return false;
         }
         int need = prefix.length + tail.length;

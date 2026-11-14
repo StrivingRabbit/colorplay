@@ -140,15 +140,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.15";
+    public static final String BUILD_REV = "1.0.4-beta.16";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
      *
      * <p>beta.15 有过两份内容不同的包（首份只有音频/冻结补偿；第二份追加了
-     * MFi 挑战签名兼容）。版本号相同，靠这一位区分手机里装的是哪一份。</p>
+     * MFi 挑战签名兼容），版本号相同，靠这一位区分手机里装的是哪一份。
+     * beta.16 起每版都显式带 tag，首个构建为 {@code r1}。</p>
      */
-    public static final String BUILD_TAG = "r2";
+    public static final String BUILD_TAG = "r1";
 
     private static final String TAG = "AutoConnectMode";
 
@@ -225,6 +226,15 @@ public final class AutoConnectMode {
        （服务起来又立刻挂掉属于另一类问题，不属于 START 没生效）。
        配合退避表，6 次 ≈ 90 秒（2+4+8+16+30+30），足够宽松。 */
     private static final int GUARD_MAX_BLIND_TRIES = 6;
+
+    /* ---- 冻结补偿（resumeAfterFreeze）的两条限制 ----
+       见 resumeAfterFreeze 的注释：间隔超过 30 分钟视为「长时间休眠」不补偿，
+       补偿本身 10 分钟最多一次。两者都只影响「解冻后要不要重新武装守护」，
+       不影响 onResume / 开机广播 / 面板重连那几条正常入口。 */
+    private static final long FREEZE_RESCUE_MAX_GAP_MS = 1800000L;
+    private static final long FREEZE_RESCUE_MIN_GAP_MS = 600000L;
+    /** 上一次「解冻补偿真的武装了守护」的时刻；0 = 本进程还没补偿过。 */
+    private static volatile long sLastFreezeRescueAt;
 
     /* ---- 会话状态探测的三种结论 ----
        L1()/s1() 都在主 dex，只能反射调用。查找失败时绝不能永久缓存失败态：
@@ -737,14 +747,33 @@ public final class AutoConnectMode {
      * 三态、用户断开静默期全部满足时才把守护重新挂上，之后的补发仍走
      * {@link #guardTick} 自己的三态判定与退避。不满足任何一条就静默返回，
      * 绝不比 onResume 路径多发出一枪。</p>
+     *
+     * <p><b>为什么还要看 {@code gapMs} 并做 10 分钟节流</b>：这个补偿的语义是
+     * 「上车那一刻进程正好被冻住、错过了车机」，不是「每次从深度休眠里醒来都要
+     * 连一遍」。ColorOS 夜里会反复速冻/唤醒，若每次 8 秒以上的 tick 间隔都武装
+     * 一轮守护，一夜下来就是几十轮、上百次 START（守护单轮最多 6 次盲发），
+     * 纯耗电且会反复拉起 Car+ 进程。所以：间隔超过 30 分钟的一律按「长时间休眠」
+     * 处理不补偿；补偿动作本身 10 分钟内最多一次。真正的上车场景里冻结是秒级到
+     * 分钟级，两条限制都碰不到。</p>
+     *
+     * @param gapMs 这一次检测到的 tick 间隔（毫秒）；调用方拿不到时传 0，
+     *              表示只做 10 分钟节流、不做长休眠过滤。
      */
-    public static void resumeAfterFreeze(Context c) {
+    public static void resumeAfterFreeze(Context c, long gapMs) {
         if (c == null) {
             return;
         }
         try {
+            if (gapMs > FREEZE_RESCUE_MAX_GAP_MS) {
+                return;
+            }
             if (isGuarding()) {
                 /* 守护本来就在跑：主线程解冻后它会自己继续 tick，无需重复武装。 */
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (sLastFreezeRescueAt > 0
+                    && now - sLastFreezeRescueAt < FREEZE_RESCUE_MIN_GAP_MS) {
                 return;
             }
             SharedPreferences p = prefs(c);
@@ -771,6 +800,9 @@ public final class AutoConnectMode {
             if (readyState() != LINK_DOWN) {
                 return;
             }
+            /* 只有真的要武装时才记节流时刻：前面任何一条不满足都不该占额度，
+               否则「解冻时正好在恢复静默期」会把下一次真正的补偿吞掉。 */
+            sLastFreezeRescueAt = now;
             startGuard(c, addr, "freeze-recovery");
         } catch (Throwable t) {
             /* 补偿失败不影响主流程：下一次 onResume / 广播 / 守护 tick 仍在。 */

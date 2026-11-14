@@ -75,8 +75,8 @@ public final class AudioRescue {
     /** 包数在该时长内有增长即视为「确实在出声」，用于提前结束重试链 */
     private static final long HEALTHY_WINDOW_MS = 15000L;
 
-    /** 自己的日志最多缓存几条，供下一次日志回调带出去 */
-    /** 扩容到 16：SessionGuard 接入后诊断行变多，避免旧的音频救援诊断被挤掉。
+    /** 自己的日志最多缓存几条，供下一次日志回调带出去。
+     *  扩容到 16：SessionGuard 接入后诊断行变多，避免旧的音频救援诊断被挤掉。
      *  SessionGuard 自己有独立队列，这里只是给原有诊断留足缓冲。 */
     private static final int OUTBOX_MAX = 16;
 
@@ -87,8 +87,9 @@ public final class AudioRescue {
      *
      * <p>这里只约束「普通重试链」（{@link #schedule} / {@link #step}）。
      * 管线停滞走 {@link #rescuePipelineStall()} 这条独立路径，不占 chains，
-     * 改由 {@link #PIPELINE_RESCUE_COOLDOWN_MS} 单独限流——两条路径正交，
-     * 不能用一个上限同时卡住，否则管线卡死时会被已耗尽的重试链挡住。</p>
+     * 改由 {@link #PIPELINE_RESCUE_MS}（30/60/120 秒、单会话 3 次）单独限流——
+     * 两条路径正交，不能用一个上限同时卡住，否则管线卡死时会被已耗尽的
+     * 重试链挡住。</p>
      */
     private static final int MAX_CHAINS = 8;
 
@@ -132,6 +133,15 @@ public final class AudioRescue {
     private static boolean pending;
     private static int attempt;
     private static String pendingReason = "";
+    /**
+     * 重试链代次：每 {@link #schedule(String)} 一次 +1。
+     *
+     * <p>工作线程是异步的，返回时这条链可能已经被「包数恢复」取消、又被下一次
+     * 故障重新排上。只看 {@code pending} 分不清「我这一轮的链」和「别人的新链」，
+     * 旧线程的 {@link #finish} 会按自己的 n 去排下一条 STEP、把新链的节奏顶掉。
+     * 代次不符就安静退出。</p>
+     */
+    private static int chainId;
 
     /* ---- 心跳 / 包计数 ---- */
     private static long lastBeatAt;
@@ -409,7 +419,12 @@ public final class AudioRescue {
            静音帧仍在发包、sent_packets_total 会继续增长，单靠包数无法发现。 */
         boolean pcmObserved = readBool(line, "source_pcm_observed=");
         long converted = readLong(line, "converted_frames=");
-        if (pcmObserved && converted == 0L) {
+        /* 「在播却卡死」= 本窗口确实喂进了 PCM，但重采样器一帧都没转出来。
+           下面清退避档位时必须排除这一种：卡死时静音帧仍在发包、
+           sent_packets_total 照样增长，只看包数增长会把「越卡越重试」的
+           退避重新清零，30/60/120 与 3 次上限永远走不到。 */
+        boolean pipelineStalled = pcmObserved && converted == 0L;
+        if (pipelineStalled) {
             if (pipelineStallAt == 0L) {
                 pipelineStallAt = now;
             }
@@ -429,8 +444,11 @@ public final class AudioRescue {
             stallCount = 0;
             stallReported = false;
             stallSinceAt = 0L;
-            /* 包数在增长 = 管线真的活了：管线停滞救援的退避档位清零。 */
-            pipelineRescues = 0;
+            /* 包数在增长通常意味着「真的在出声」，但管线卡死时静音帧也在发包
+               （见上面的 pipelineStalled），所以只有「不在卡死」才算恢复。 */
+            if (!pipelineStalled) {
+                pipelineRescues = 0;
+            }
             if (healthySinceAt == 0L) {
                 healthySinceAt = now;
             } else if (now - healthySinceAt >= HEALTHY_RESET_MS) {
@@ -597,6 +615,7 @@ public final class AudioRescue {
         chains++;
         pending = true;
         attempt = 0;
+        chainId++;
         pendingReason = reason;
         HANDLER.removeCallbacks(STEP);
         HANDLER.postDelayed(STEP, RETRY_MS[0]);
@@ -625,6 +644,7 @@ public final class AudioRescue {
         final long packets;
         final int stuck;
         final int gen;
+        final int chain;
         synchronized (AudioRescue.class) {
             c = appCtx;
             if (c == null) {
@@ -641,6 +661,7 @@ public final class AudioRescue {
             }
             attempt++;
             n = attempt;
+            chain = chainId;
             rebuild = needsRebuild();
             rate = fmtRate;
             channels = fmtChannels;
@@ -681,7 +702,7 @@ public final class AudioRescue {
                     }
                     return;
                 }
-                finish(n, reason, rebuilt, sent, rate, channels, bits, packets, stuck);
+                finish(chain, n, reason, rebuilt, sent, rate, channels, bits, packets, stuck);
             }
         }, "ocarplay-audio-rescue");
         try {
@@ -695,11 +716,19 @@ public final class AudioRescue {
     }
 
     /** 工作线程收尾：记录诊断、安排下一次重试 */
-    private static synchronized void finish(int n, String reason, boolean rebuilt, boolean sent,
+    private static synchronized void finish(int chain, int n, String reason,
+                                            boolean rebuilt, boolean sent,
                                             int rate, int channels, int bits,
                                             long packets, int stuck) {
         if (!pending) {
             /* 期间已经恢复或会话已结束，不再继续 */
+            return;
+        }
+        if (chain != chainId) {
+            /* 我这一轮排出去的工作线程回来晚了：这条链已被取消，或者已经被
+               一次新故障重新排过。按自己的 n 去 take 下一次 STEP 会顶掉新链的
+               节奏（新链的第一次等待被换成更长的 RETRY_MS[n]），也会多写一条
+               属于旧链的诊断。旧线程只退出，不碰任何共享状态。 */
             return;
         }
         if (sent) {
@@ -742,6 +771,11 @@ public final class AudioRescue {
      *   <li>冷却按 {@link #PIPELINE_RESCUE_MS} 30/60/120 秒退避，单会话最多 3 次，
      *       防「重建了也没用」的自激风暴。</li>
      * </ul>
+     *
+     * <p><b>调用时机由 {@link #checkPipelineStall()} 决定</b>：它只在「该救一次」
+     * 的时刻返回非空（停滞够久、未到上限、退避已过），所以本方法里的上限/退避
+     * 判断只是防御性兜底 —— 走到这里时它们本应已经满足。任何提前返回都<b>不</b>
+     * 清 {@code pipelineStallAt}，让下一次 check 重新评估。</p>
      */
     private static void rescuePipelineStall() {
         final Context c = appCtx;
@@ -755,33 +789,39 @@ public final class AudioRescue {
             reset();
             return;
         }
+        final int n = pipelineRescues;
+        if (n >= PIPELINE_RESCUE_MS.length) {
+            /* 单会话 3 次都用完还不好：不再拆建。onFlow() 里管线真的恢复
+               （or 会话结束 reset）会把计数清零，不会永久锁死下一次故障。 */
+            pipelineStallReported = true;
+            return;
+        }
         long now = SystemClock.elapsedRealtime();
         /* 重试链正在跑、且它的 reason 本来就会重建会话：让它先动，这里不再叠加，
-           否则「链第一次尝试」与「本救援」几乎同时各建一次音频会话。 */
+           否则「链第一次尝试」与「本救援」几乎同时各建一次音频会话。
+           只推后、不消耗救援额度（30 秒后再评估），也不能就这样静默放弃 ——
+           直接 return 而不动 lastPipelineRescueAt 的话，下一次 check 仍判定
+           「该救」，会在每一行日志上重复进来。 */
         if (pending && needsRebuild()) {
+            lastPipelineRescueAt = now;
             return;
         }
         /* 5 秒内已经有人重建过（重试链的线程或本路径上一轮），不叠加第二次。 */
         if (rebuildIssuedAt > 0 && now - rebuildIssuedAt < REBUILD_MUTEX_MS) {
-            return;
-        }
-        int n = pipelineRescues;
-        if (n >= PIPELINE_RESCUE_MS.length) {
-            /* 单会话 3 次都用完还不好：不再拆建。收到包数增长后 onFlow() 会清零，
-               会话结束也会清零，不会永久锁死下一次故障。 */
+            lastPipelineRescueAt = now;
             return;
         }
         // lastPipelineRescueAt == 0 表示本进程从未救援过。elapsedRealtime() 从开机
         // 起算，开机 30 秒内它本身就小于冷却值；不加 >0 判断会把开机阶段首次
         // 管线停滞误当成「冷却中」直接吞掉（恰恰是上车时最需要救援的时段）。
-        if (lastPipelineRescueAt > 0 && now - lastPipelineRescueAt < PIPELINE_RESCUE_MS[n]) {
+        if (lastPipelineRescueAt > 0 && now - lastPipelineRescueAt < pipelineRescueWaitMs()) {
             return;
         }
         // 冷却标记必须放在前置条件都满足之后，否则 svc 不可用时也会白占 30 秒。
         lastPipelineRescueAt = now;
         pipelineRescues = n + 1;
-        /* 救援已发出：清掉停滞标记，让「重建后仍在卡死」能重新报出，好让上面
-           的退避档位真正生效（否则 reported 不撤，退避表永远不会被走到）。 */
+        /* 救援已发出：清掉停滞标记，让「重建后仍在卡死」能在下一档（30/60 秒后）
+           重新报出并再救一次。不清的话 check 只会报告一次，退避表永远走不到。 */
         pipelineStallAt = 0L;
         pipelineStallReported = false;
         final int attempt = n + 1;
@@ -862,8 +902,41 @@ public final class AudioRescue {
 
     /* ============================ 音频管线停滞诊断 ============================ */
 
+    /**
+     * 本次停滞是否已经用满救援额度（{@link #PIPELINE_RESCUE_MS} 的档数）。
+     */
+    private static boolean pipelineRescueCapped() {
+        return pipelineRescues >= PIPELINE_RESCUE_MS.length;
+    }
+
+    /**
+     * 距下一次管线救援还需要等多久；{@code 0} = 现在就可以。
+     *
+     * <p>档位按下标取「上一次救援之后该等多久」：第 1 次救援之后等
+     * {@code PIPELINE_RESCUE_MS[0]}（30 秒）再试第 2 次，之后 60 秒，第 3 次
+     * 用完即到上限。beta.15 第一版写成 {@code [n]}（n 已经是救援次数），
+     * 第一档直接被跳过成 60 秒，与文档里的 30/60/120 不符。</p>
+     *
+     * <p>{@code lastPipelineRescueAt > 0} 但次数还是 0 是「让位给重试链」的
+     * 推后状态，也按第一档 30 秒算，否则 check 会在每一行日志上重新判定
+     * 「该救了」。</p>
+     */
+    private static long pipelineRescueWaitMs() {
+        if (lastPipelineRescueAt == 0L) {
+            return 0L;
+        }
+        int i = pipelineRescues - 1;
+        if (i < 0) {
+            i = 0;
+        }
+        if (i >= PIPELINE_RESCUE_MS.length) {
+            i = PIPELINE_RESCUE_MS.length - 1;
+        }
+        return PIPELINE_RESCUE_MS[i];
+    }
+
     private static String checkPipelineStall() {
-        if (pipelineStallAt == 0L || pipelineStallReported) {
+        if (pipelineStallAt == 0L) {
             return null;
         }
         long now = SystemClock.elapsedRealtime();
@@ -871,9 +944,34 @@ public final class AudioRescue {
         if (age < PIPELINE_STALL_MS) {
             return null;
         }
+        if (pipelineRescueCapped()) {
+            /* 3 次都重建过还卡着：等满最后一档（120 秒）再报，别在第 3 次刚发出
+               5 秒、救援线程可能还在重建时就说「没办法了」。之后只报这一次，
+               安静等它自己恢复（包数增长或会话结束都会把计数清零）。 */
+            if (pipelineStallReported) {
+                return null;
+            }
+            long lastWait = PIPELINE_RESCUE_MS[PIPELINE_RESCUE_MS.length - 1];
+            if (lastPipelineRescueAt > 0 && now - lastPipelineRescueAt < lastWait) {
+                return null;
+            }
+            pipelineStallReported = true;
+            return "AUDIO_PIPELINE_STALL no_convert_ms=" + age
+                    + " note=rescue-cap-reached(" + PIPELINE_RESCUE_MS.length + "/"
+                    + PIPELINE_RESCUE_MS.length + ")";
+        }
+        long wait = pipelineRescueWaitMs();
+        if (wait > 0L && now - lastPipelineRescueAt < wait) {
+            /* 退避中：既不重建也不报告。这里必须返回 null 而不是把
+               pipelineStallReported 置真 —— 置真会让下一次「该救援了」的时机
+               永远等不到触发点（beta.15 第一版就是这样，一次停滞实际只救了
+               一次，退避表形同虚设）。 */
+            return null;
+        }
         pipelineStallReported = true;
         return "AUDIO_PIPELINE_STALL no_convert_ms=" + age
-                + " note=pcm-observed-but-resampler-output-zero";
+                + " note=pcm-observed-but-resampler-output-zero"
+                + (pipelineRescues > 0 ? " rescues=" + pipelineRescues : "");
     }
 
     /* ============================ 工具 ============================ */
@@ -972,6 +1070,7 @@ public final class AudioRescue {
         HANDLER.removeCallbacks(STEP);
         pending = false;
         attempt = 0;
+        chainId++;   // 让还在飞行中的旧工作线程认不出自己这一轮（见 chainId 注释）
         pendingReason = "";
         everBeat = false;
         lastBeatAt = 0L;

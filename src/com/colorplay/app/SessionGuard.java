@@ -481,9 +481,11 @@ public final class SessionGuard {
                        记日志的话醒来后没人再发起连接）。只在「会话没在跑」时做：
                        会话在跑时协议栈会自行恢复，额外武装守护只会对正常会话
                        补发 START。resumeAfterFreeze 自己会做全量前置检查
-                       （开关/地址/同意/三态/静默期），不满足就静默返回。 */
+                       （开关/地址/同意/三态/静默期），并按 gap_ms 区分「上车时
+                       被冻住」与「夜里长时间休眠」，10 分钟内最多补偿一次，
+                       不满足就静默返回。 */
                     if (!sInSession && sCtx != null) {
-                        AutoConnectMode.resumeAfterFreeze(sCtx);
+                        AutoConnectMode.resumeAfterFreeze(sCtx, tickGap);
                     }
                 }
 
@@ -559,6 +561,11 @@ public final class SessionGuard {
      * 不能直接调 {@code c0.g}，但它的结论必须出现在用户导出的日志里，否则
      * 「车机换了签名编码」和「车机签错了」在日志上完全一样。走本类已有的
      * 出队通道即可，队列上限与丢弃策略完全一致。</p>
+     *
+     * <p><b>刻意不受 {@link #ENABLED} 约束</b>（而 {@link #emit} 受）：ENABLED
+     * 是「会话守护诊断」的开关，关掉它只该让 SESSION_GUARD_* 停写；MFi 结论
+     * 属于连接失败的唯一证据，不能跟着一起消失。ENABLED 为 false 时
+     * {@link #poll()} 不再出队，队列涨到 OUTBOX_MAX 就丢最旧的，不会泄漏。</p>
      */
     public static void post(String line) {
         if (line == null || line.length() == 0) {

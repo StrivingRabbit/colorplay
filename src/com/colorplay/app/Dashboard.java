@@ -1455,11 +1455,6 @@ public final class Dashboard {
         }
     }
 
-    /**
-     * 页头：标题 + 右侧两个小胶囊。
-     * 定位方式是按文字找「原生 Car+」那个按钮，它的父线性布局就是 header 行，
-     * 这样不依赖任何 id，也不受混淆影响。
-     */
     /** 标题 = 产品名 + 版本号（版本号用小一号的淡色字，带 beta 后缀） */
     private static CharSequence buildTitle(Activity a, boolean dark) {
         String ver = "";
