@@ -127,6 +127,21 @@ public final class AudioRescue {
         }
     };
 
+    /**
+     * 会话结束后重新武装后台守护的任务。
+     *
+     * <p>用同一实例而不是每次 new，是为了能在 {@link #onSessionEnd()} 里
+     * 先 {@code removeCallbacks} 再 post —— 会话结束可能连着触发两次
+     * （蓝牙→WiFi 换传输时 {@code onSessionEnd} 会正常跑一次），
+     * 不清理就会叠两个任务各武装一轮。</p>
+     */
+    private static final Runnable GUARD_AFTER_END = new Runnable() {
+        @Override
+        public void run() {
+            AutoConnectMode.guardAfterSessionEnd(appCtx);
+        }
+    };
+
     private static Context appCtx;
 
     /* ---- 重试链状态 ---- */
@@ -300,6 +315,13 @@ public final class AudioRescue {
            动 z9()——否则旧会话的救援会拆掉新会话刚建立好的音频。 */
         sessionGeneration++;
         reset();
+        /* 会话结束后重新武装一轮后台守护：App 不在前台时这是「断开后还能自己
+           恢复」的唯一入口。放到主线程做 —— guardAfterSessionEnd 会写导出日志
+           （落盘），不能在本方法的 synchronized 里做 I/O。
+           延迟 1 秒：给可能紧跟着的传输切换 / 服务重启让位，之后守护自己会按
+           L1()/ready 三态判断，会话还在跑就只等待、不补发。 */
+        HANDLER.removeCallbacks(GUARD_AFTER_END);
+        HANDLER.postDelayed(GUARD_AFTER_END, 1000L);
     }
 
     /* ============================ 日志解析 ============================ */
@@ -438,6 +460,11 @@ public final class AudioRescue {
             return;
         }
         if (lastPackets >= 0L && packets > lastPackets) {
+            /* 包数在增长 = 链路确实活着（管线卡死时也算「连着但音频不动」）。
+               这是「热恢复」最硬的一条存活证据：连接侧靠它区分「断开后恢复」
+               与「冷启动」，前者 40 秒就拨号、后者才等 8 分钟。
+               noteAlive 内部有 20 秒落盘节流，这里每秒都可能走到。 */
+            AutoConnectMode.noteAlive(appCtx);
             /* 确认在真出声：结束重试链、清计数、顺手清掉过期的失败状态 */
             lastAdvanceAt = now;
             stuckWindows = 0;

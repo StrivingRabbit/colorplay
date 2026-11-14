@@ -27959,6 +27959,18 @@
     .line 103
     if-eqz p3, :cond_8
 
+    # 1.0.4-beta.17：b0 是「本实例已经启动过一次会话」的锁存标志 ——
+    # 全文件只有下面 :cond_8 里一处把它写成 true，**没有任何地方清回 false**。
+    # 后果：车机断开后服务进程仍活着（f1 只在停止流程里清零），b0 一直为 true，
+    # 于是之后每一个 START 都落进下面这句 "Session already running" 被直接丢弃。
+    # 自动重连因此永远连不上（守护/界面/广播发的 START 全被这里吃掉），
+    # 而用户手点「断开 → 连接」之所以有效，正是因为断开停掉了服务、新实例 b0=false。
+    # 现在按「会话是否真的就绪」细分：g1 为真才是真的在跑，照旧丢弃；
+    # g1 为假说明上一轮会话已经结束，清掉锁存值，让这次 START 重新开始。
+    sget-boolean p3, Lcom/colorplay/app/WirelessCarPlayService;->g1:Z
+
+    if-eqz p3, :cond_b0_stale
+
     .line 104
     .line 105
     const-string p1, "Session already running; no automatic second connection"
@@ -27971,6 +27983,14 @@
     .line 109
     .line 110
     return v1
+
+    # 上一轮会话已结束、但锁存标志还留着：清掉它，回到正常的启动路径。
+    :cond_b0_stale
+    const/4 p3, 0x0
+
+    iput-boolean p3, p0, Lcom/colorplay/app/WirelessCarPlayService;->b0:Z
+
+    goto :cond_8
 
     .line 111
     :cond_8

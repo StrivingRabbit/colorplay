@@ -140,7 +140,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.16";
+    public static final String BUILD_REV = "1.0.4-beta.17";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
@@ -162,6 +162,22 @@ public final class AutoConnectMode {
     private static final String KEY_MANUAL_AT = "last_manual_at";
     /** 「守护挂上 → 连好」的耗时，Dashboard 自检卡片读同一个键。 */
     private static final String KEY_CONNECT_MS = "last_connect_ms";
+    /** 最近一次「确认会话真的活着」的墙钟时刻，用于跨进程判断「刚才还连着」。 */
+    private static final String KEY_ALIVE_AT = "last_alive_at";
+
+    /* ---- 热恢复（1.0.4-beta.17）----
+       原来所有非手动入口的首次主动拨号都等 {@link #FIRST_HIT_PASSIVE_MS}（8 分钟），
+       依据是「别挡住车机自己连进来的 5.8~12.6 秒」。但那个延迟本意是给
+       <b>冷启动 / 开机</b>用的 —— 那时候车机可能还没上电。断开后的恢复不是这种
+       场景：车机就在旁边、几秒前还连着，它要么自己 10 秒内回来，要么根本不会回来
+       （这时我们得拨）。等 8 分钟等于「这次自动恢复没有下文」，用户看到的就是
+       「自动恢复连不上」，而手动点一下 25 秒就连上了。
+       所以按「最近有没有真的连通过」分两档：连过 → 40 秒就拨；没连过 → 仍 8 分钟。 */
+    private static final long HOT_RECOVERY_WINDOW_MS = 300000L;
+    /** 热恢复时首次主动拨号的延迟：给车机 40 秒自己回来，不回来我们就拨。 */
+    private static final long FIRST_HIT_HOT_MS = 40000L;
+    /** 存活打点的落盘节流：音频流每秒都在报，不能每次都 apply()。 */
+    private static final long ALIVE_PERSIST_GAP_MS = 20000L;
 
     private static final String ACTION_START = "com.colorplay.app.WIRELESS_START";
     private static final String SERVICE_CLS = "com.colorplay.app.WirelessCarPlayService";
@@ -226,6 +242,15 @@ public final class AutoConnectMode {
        （服务起来又立刻挂掉属于另一类问题，不属于 START 没生效）。
        配合退避表，6 次 ≈ 90 秒（2+4+8+16+30+30），足够宽松。 */
     private static final int GUARD_MAX_BLIND_TRIES = 6;
+
+    /* 「服务活着但没就绪」多久之后允许守护强制重新发起一次连接（1.0.4-beta.17）。
+       原生连接流程失败后服务不会自己退出，{@link #start} 又会因为 L1() 为真返回
+       skipped-running，于是守护只能一直 wait-up 到 8 分钟窗口结束 ——
+       App 在后台时，自动恢复就死在这里。
+       60 秒 > q0 的 4 轮 page 超时（约 31 秒），短于它会把正在建立的会话打断；
+       一个守护窗口最多强制一次，避免反复打断。 */
+    private static final long GUARD_FORCE_RESTART_AGE_MS = 60000L;
+    private static boolean sGuardForcedRestart;
 
     /* ---- 冻结补偿（resumeAfterFreeze）的两条限制 ----
        见 resumeAfterFreeze 的注释：间隔超过 30 分钟视为「长时间休眠」不补偿，
@@ -872,20 +897,35 @@ public final class AutoConnectMode {
        Application Context，让这里也能读落盘值。开机广播那条路不经过 App，
        自然读不到，正好按自动连接走 8 分钟。 */
     private static volatile long sManualAt;
+    /** 最近一次「确认会话真的活着」的时刻（{@code elapsedRealtime}），0 = 本进程没见过。 */
+    private static volatile long sLastAliveAt;
     /** 最近一次「用户手动接管」的时刻（{@code elapsedRealtime}），供 Dashboard 让位。 */
     private static volatile long sUserTakeoverAt;
 
     /** 手点车机后多久之内仍按「用户主动」处理首次连接。 */
     private static final long MANUAL_FAST_WINDOW_MS = 60000L;
 
-    /** 给 q0.smali 调用：本次会话的首次主动连接该等多久。 */
+    /**
+     * 给 q0.smali 调用：本次会话的首次主动连接该等多久。
+     *
+     * <p>三档（1.0.4-beta.17 起）：</p>
+     * <ul>
+     *   <li><b>手动</b>（60 秒内点过连接/重连）→ 25 秒；</li>
+     *   <li><b>热恢复</b>（5 分钟内确认过会话活着）→ 40 秒：车机就在旁边，
+     *       给它 40 秒自己回来，不回来我们立刻拨，而不是干等 8 分钟；</li>
+     *   <li><b>冷启动</b>（其余情况：开机、进程被杀后自动连）→ 8 分钟：
+     *       这时车机可能还没上电，早拨只会占着链路。</li>
+     * </ul>
+     */
     public static long firstHitDelayMs() {
         long at = sManualAt;
         if (at != 0L && SystemClock.elapsedRealtime() - at < MANUAL_FAST_WINDOW_MS) {
             return FIRST_HIT_MANUAL_MS;
         }
-        /* 进程内字段没了（进程被回收），读落盘的墙钟值兜底。
-           时间被往回调时 delta 为负，按「不在窗口内」处理，与 Dashboard 同判。 */
+        /* 进程内时间戳优先；进程被回收过时靠落盘的墙钟值兜底，两处判断同一窗口。 */
+        if (aliveRecently()) {
+            return FIRST_HIT_HOT_MS;
+        }
         try {
             Context app = sAppContext;
             if (app != null) {
@@ -900,6 +940,140 @@ public final class AutoConnectMode {
             /* 读不到就按自动连接处理，不影响启动 */
         }
         return FIRST_HIT_PASSIVE_MS;
+    }
+
+    /**
+     * 会话确认活着时打点，供 {@link #firstHitDelayMs()} 判断「这是热恢复还是冷启动」。
+     *
+     * <p>调用点有三处，覆盖三条互不依赖的存活证据：</p>
+     * <ul>
+     *   <li>{@code AudioRescue.onFlow}：{@code sent_packets_total} 在增长 ——
+     *       最硬的证据，说明真的在出画面/声音；</li>
+     *   <li>{@code guardTick} 的 {@code ready == LINK_UP} 分支；</li>
+     *   <li>{@code cancelGuard("connected")} —— 守护连上就收手，这一枪必须补，
+     *       否则「连上后守护退出、之后再没有打点」。</li>
+     * </ul>
+     *
+     * <p>落盘按 {@link #ALIVE_PERSIST_GAP_MS} 节流：音频流每秒都在报，
+     * 每次 {@code apply()} 会把内存里的整份 prefs 复制一遍。</p>
+     */
+    public static void noteAlive(Context c) {
+        long now = SystemClock.elapsedRealtime();
+        long prev = sLastAliveAt;
+        sLastAliveAt = now;
+        if (c == null) {
+            return;
+        }
+        if (prev != 0L && now - prev >= 0L && now - prev < ALIVE_PERSIST_GAP_MS) {
+            return;
+        }
+        try {
+            prefs(c).edit().putLong(KEY_ALIVE_AT, System.currentTimeMillis()).apply();
+        } catch (Throwable ignored) {
+            /* 落盘失败不影响进程内判断 */
+        }
+    }
+
+    /**
+     * 最近 {@link #HOT_RECOVERY_WINDOW_MS} 内是否确认过会话活着。
+     *
+     * <p>先看进程内时间戳，再退回落盘的墙钟值（进程被 ColorOS 速冻回收过）。
+     * 墙钟被往回调时 delta 为负，按「不在窗口内」处理 —— 与
+     * {@link #firstHitDelayMs()} 的 manual 兜底同判。</p>
+     */
+    private static boolean aliveRecently() {
+        long now = SystemClock.elapsedRealtime();
+        long at = sLastAliveAt;
+        if (at != 0L && now - at >= 0L && now - at < HOT_RECOVERY_WINDOW_MS) {
+            return true;
+        }
+        try {
+            Context app = sAppContext;
+            if (app != null) {
+                long wall = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .getLong(KEY_ALIVE_AT, 0L);
+                long delta = System.currentTimeMillis() - wall;
+                if (wall > 0L && delta >= 0L && delta < HOT_RECOVERY_WINDOW_MS) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            /* 读不到按「不是热恢复」处理 */
+        }
+        return false;
+    }
+
+    /**
+     * 记录一次「服务活着、但上一轮连接已经结束」的重新发起。
+     *
+     * <p>这是 beta.17 的关键自证行：用户报「自动恢复连不上」时先看有没有
+     * {@code CONNSEL STALE_SERVICE_RESTART} —— 有就说明界面确实在重新发 START，
+     * 接下来该看服务侧有没有接住；没有就说明还没走到这个判定（仍在上一次
+     * 建立的 45 秒窗口内）。</p>
+     */
+    public static void noteStaleRestart(Context c, String reason) {
+        log(c, "STALE_SERVICE_RESTART reason=" + reason
+                + " note=service-alive-but-not-ready");
+    }
+
+    /**
+     * 广播入口（开机 / 蓝牙 ACL 重连）用：现在能不能自己发起一次自动连接。
+     *
+     * <p>用户刚手动断开时返回 {@code false}：那一刻车机在做 60~80 秒冷启动，
+     * 而用户的操作意图就是「别连」。{@code AutoConnectReceiver} 原来不看这个，
+     * 只要蓝牙 ACL 重新建立就会反过来把会话连回去 —— 用户点了断开、一秒后又
+     * 自己连上，等于断开按钮失效。</p>
+     */
+    public static boolean canAutoStart(Context c) {
+        if (c == null) {
+            return false;
+        }
+        try {
+            return !recoveringFromUserStop(c);
+        } catch (Throwable t) {
+            /* 读不到 prefs 时宁可放行：这是「要不要连」的增强判断，不是安全边界 */
+            return true;
+        }
+    }
+
+    /**
+     * 会话结束后的重新武装：地址与开关从 prefs 取，没有就静默返回。
+     *
+     * <p>为什么需要：{@link #autoConnect} 只在 {@code onCreate/onResume} 跑，
+     * 后台守护最多 8 分钟就收手。如果会话是在 App 不在前台时断的（车机熄火、
+     * 蓝牙掉线），之后没有任何入口会重新拉起服务 —— 车机再回来时手机侧没人接，
+     * 用户看到的还是「连不上」。CarDroid 那一侧是常驻监听，我们没有那个前提，
+     * 折中办法是「会话一结束就重新武装一轮守护」，由它按退避节奏兜住这段窗口。</p>
+     *
+     * <p>只对「刚才真的连着」的会话生效（{@link #aliveRecently()}）：从未连上过的
+     * 失败尝试不该反复武装守护，那会把 8 分钟窗口和 6 次盲发耗在没用的地方。</p>
+     */
+    public static void guardAfterSessionEnd(Context c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            if (!aliveRecently()) {
+                return;
+            }
+            if (isGuarding()) {
+                return;
+            }
+            SharedPreferences p = prefs(c);
+            if (!p.getBoolean(KEY_AUTO, false)) {
+                return;
+            }
+            String addr = p.getString(KEY_ADDR, null);
+            if (addr == null || addr.length() == 0) {
+                return;
+            }
+            if (!consentAccepted(c)) {
+                return;
+            }
+            startGuard(c, addr, "session-end");
+        } catch (Throwable ignored) {
+            /* 重新武装失败不影响主流程：onResume / 广播仍在 */
+        }
     }
 
     /**
@@ -964,6 +1138,7 @@ public final class AutoConnectMode {
                 sGuardOn = true;
                 sGuardTries = 0;
                 sGuardSawService = false;
+                sGuardForcedRestart = false;
                 sGuardStartAt = SystemClock.elapsedRealtime();
                 sGuardLastState = null;
             }
@@ -1002,6 +1177,7 @@ public final class AutoConnectMode {
             sGuardOn = false;
             sGuardTries = 0;
             sGuardSawService = false;
+            sGuardForcedRestart = false;
             sGuardCtx = null;
             sGuardAddr = null;
             sGuardLastState = null;
@@ -1021,6 +1197,13 @@ public final class AutoConnectMode {
                 } catch (Throwable ignored) {
                     /* 落盘失败不影响主流程 */
                 }
+            }
+            /* 连上即收手这条路径也要留存活打点：守护退出后就没有第二个地方会
+               记录「这车刚才真的连上了」，而热恢复正是靠它区分「断开恢复」
+               与「冷启动」。放在 MIN_CONNECT_SAMPLE_MS 之外，2 秒内就连好的
+               情形同样是活证据。 */
+            if ("connected".equals(reason)) {
+                noteAlive(c);
             }
         }
         /* 任何「用户主动接管」（列表点车机 = manual-device、面板点重连 =
@@ -1116,6 +1299,8 @@ public final class AutoConnectMode {
         }
         int ready = readyState();
         if (ready == LINK_UP) {
+            /* 连上了：给「热恢复」留下存活打点，之后再断就能走 40 秒档。 */
+            noteAlive(c);
             noteGuardState(c, "connected");
             cancelGuard(c, "connected");
             return;
@@ -1157,6 +1342,45 @@ public final class AutoConnectMode {
             if (!sawService) {
                 synchronized (LOCK) {
                     sGuardSawService = true;
+                }
+            }
+            /* 1.0.4-beta.17：服务活着 ≠ 在连。原生连接流程失败后服务不退出，
+               L1() 会一直为真，{@link #start} 因此永远返回 skipped-running，
+               守护只能 wait-up 到窗口结束 —— App 不在前台时，自动恢复就死在
+               这里，车机再回来也没人接。给一次强制重新发起的机会：距守护挂上
+               超过 {@link #GUARD_FORCE_RESTART_AGE_MS} 仍未就绪，说明上一轮
+               已经结束；发一次 START，服务侧会把「已启动过」的锁存值清掉重来。 */
+            if (ready == LINK_DOWN && age > GUARD_FORCE_RESTART_AGE_MS
+                    && !sGuardForcedRestart) {
+                boolean doIt = false;
+                synchronized (LOCK) {
+                    if (sGuardOn && !sGuardForcedRestart) {
+                        sGuardForcedRestart = true;
+                        doIt = true;
+                    }
+                }
+                if (doIt) {
+                    /* fill_display 读 prefs 是内存操作，锁外做。 */
+                    boolean fill = false;
+                    try {
+                        fill = p.getBoolean("fill_display_" + addr, false);
+                    } catch (Throwable ignored) {
+                        /* 读不到按 false */
+                    }
+                    Intent it = new Intent()
+                            .setClassName(c, SERVICE_CLS)
+                            .setAction(ACTION_START)
+                            .putExtra(EXTRA_ADDR, addr)
+                            .putExtra(EXTRA_FILL, fill);
+                    try {
+                        c.startForegroundService(it);
+                        noteStart("guard-forced");
+                        log(c, "guard forced restart age=" + age + "ms ready=false"
+                                + " note=service-alive-but-not-ready");
+                    } catch (Throwable t) {
+                        log(c, "guard forced restart blocked: "
+                                + t.getClass().getSimpleName());
+                    }
                 }
             }
             GUARD_HANDLER.postDelayed(GUARD_TASK, GUARD_INTERVAL_MS);

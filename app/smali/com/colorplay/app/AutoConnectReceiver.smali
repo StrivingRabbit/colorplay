@@ -124,12 +124,23 @@
     if-eqz v3, :cond_return
 
     .line 7
-    # 已连接则跳过
+    # 已连接则跳过：if-nez = 「v3 非 0 就跳走」，L1() 为真（服务已在跑）时 return。
+    # （核对记录：这里本来是对的，1.0.4-beta.17 一度误判成写反，已按字节码语义还原，
+    #   if-nez/if-eqz 的方向不再改动。）
     invoke-static {}, Lcom/colorplay/app/WirelessCarPlayService;->L1()Z
 
     move-result v3
 
     if-nez v3, :cond_return
+
+    # 1.0.4-beta.17：用户刚手动断开后的静默期（车机冷启动 60~80 秒）里不要
+    # 反过来把它连回来。与 Dashboard.autoReconnectTick / 后台守护用同一个判断，
+    # 避免「点了断开，一秒后又被这个广播连上」。canAutoStart() 返回 false（0）时跳过。
+    invoke-static {p1}, Lcom/colorplay/app/AutoConnectMode;->canAutoStart(Landroid/content/Context;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_return
 
     .line 8
     # 触发连接：WIRELESS_START + selectedBtAddress

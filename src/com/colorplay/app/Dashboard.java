@@ -126,9 +126,15 @@ public final class Dashboard {
 
     /* 自动重连节奏（1.0.4-beta.10）：原来固定 30 秒一次、最多 3 次。配合
        「只有界面刷新才会 tick」这一条，用户停在首页干等一分钟是常态。
-       改成前紧后松：4s / 8s / 15s / 25s，四次机会都在头一分钟内用完。
-       仍保留次数上限与 8 秒节流语义，不会无限重试。 */
-    private static final long[] AUTO_RETRY_GAPS = {4000L, 8000L, 15000L, 25000L};
+
+       1.0.4-beta.17：四档合计 52 秒 < 车机冷启动实测 78 秒（17:18 日志三次
+       78/79/78），于是「界面还在重试」和「车机还没回来」这两件事永远错开：
+       四次机会全打在车机离线的时间里，之后界面显示「请手动重连」不再动作，
+       用户看到的就是「自动恢复连不上」。改成前紧后松、合计 170 秒：
+       前两次抓「只是抖了一下」的快速恢复，后四次覆盖车机冷启动窗口。
+       仍保留次数上限，不会无限重试。 */
+    private static final long[] AUTO_RETRY_GAPS = {
+            5000L, 10000L, 20000L, 30000L, 45000L, 60000L};
     private static final int AUTO_RETRY_MAX = AUTO_RETRY_GAPS.length;
 
     /* startConnect() 的结果码。以前只返回 boolean，于是「服务已在跑」「没选车机」
@@ -195,6 +201,13 @@ public final class Dashboard {
     /* 反射对象缓存 */
     private static volatile Class<?> sSvcClass;
     private static volatile java.lang.reflect.Method sAliveMethod;
+    /** 反射缓存：{@code WirelessCarPlayService.s1()}（running && ready）。 */
+    private static volatile java.lang.reflect.Method sReadyMethod;
+
+    /** 服务「活着但没就绪」超过这个时长，就认为上一轮连接已经结束，可以重新发起。
+     *  q0 的主动连接一轮约 31 秒（4 轮 × 7.7 秒 page 超时），45 秒留足余量；
+     *  短于它则视为「还在建立」，不去插手。 */
+    private static final long SERVICE_STALE_AGE_MS = 45000L;
     private static volatile java.lang.reflect.Field sTabField;
     /* 深色模式当前值，供静态方法快速判断 */
     private static volatile boolean sDarkMode;
@@ -1232,7 +1245,23 @@ public final class Dashboard {
                 try {
                     Object r = alive.invoke(null);
                     if (r instanceof Boolean && ((Boolean) r).booleanValue()) {
-                        return CONNECT_ALREADY_RUNNING;
+                        /* 服务在跑，但「在跑」不等于「在连」：原生连接流程失败后
+                           服务不会自己退出（{@code f1} 只在停止流程里清零），所以
+                           这里原来无条件返回 ALREADY_RUNNING —— 之后每一次自动
+                           重连都只回这一句，一次 START 都发不出去。用户看到的就是
+                           「自动恢复连不上」，而手动「断开 → 连接」之所以有效，
+                           正是因为它先把服务停掉了（新实例的锁存标志 b0 是 false）。
+                           现在按三态细分：真就绪 / 还在建立 / 上一轮已结束。 */
+                        if (probeReady(svc)) {
+                            return CONNECT_ALREADY_RUNNING;
+                        }
+                        if (AutoConnectMode.startedWithin(SERVICE_STALE_AGE_MS)) {
+                            /* 上一枪还在建立窗口内，插手只会把它打断。 */
+                            return CONNECT_ALREADY_RUNNING;
+                        }
+                        AutoConnectMode.noteStaleRestart(a, "dashboard");
+                        /* 继续往下发 START：服务侧 beta.17 起会把「已启动过」的
+                           锁存值清掉重新开始，而不是继续丢弃这次 START。 */
                     }
                 } catch (Throwable ignored) {
                     /* 当作「没在跑」，继续往下发 START */
@@ -1268,6 +1297,32 @@ public final class Dashboard {
             return CONNECT_OK;
         } catch (Throwable t) {
             return CONNECT_FAILED;
+        }
+    }
+
+    /**
+     * 反射 {@code WirelessCarPlayService.s1()}（running && ready）。
+     *
+     * <p>查不到一律按「没就绪」处理：这个值只用来区分「真的连好了（别再动）」
+     * 与「服务活着但上一轮连接已经结束（可以重新发 START）」。判定偏保守的
+     * 后果只是多重启一次，而反过来「明明没连好却当成已连好」会让自动重连
+     * 永久停摆 —— 这正是 beta.17 要修的那个症状。</p>
+     */
+    private static boolean probeReady(Class<?> svc) {
+        java.lang.reflect.Method m = sReadyMethod;
+        if (m == null) {
+            try {
+                m = svc.getMethod("s1");
+                sReadyMethod = m;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        try {
+            Object r = m.invoke(null);
+            return r instanceof Boolean && ((Boolean) r).booleanValue();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
