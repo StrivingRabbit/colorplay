@@ -10,7 +10,7 @@ import android.content.Context
  * 不依赖包名**：谁监听 7240 就接管谁。本类只负责「装了哪个引擎」的识别，用于
  * 日志自证、界面显示，以及 CarLifeDevConfig 里备用 adb 命令的拼装，**不决定连接对象**。
  *
- * 这三个包名必须同时出现在 AndroidManifest 的 `<queries>` 中：targetSdk 34 下
+ * 这四个包名必须同时出现在 AndroidManifest 的 `<queries>` 中：targetSdk 34 下
  * `getPackageInfo` 受包可见性限制，漏声明时 [firstInstalled] 恒返回 null，
  * 日志会一直显示 `CARLIFE_ENGINE: detected=none`。
  */
@@ -18,10 +18,15 @@ object CarLifeEngine {
     /** 主目标：ColorPlay（补丁版 OPPO/一加 Car+）。 */
     const val PRIMARY = "com.oplus.ocar"
 
-    /** 识别/显示优先级：ColorPlay > 荣耀车联（上游原目标）> 通用百度 CarLife。 */
+    /**
+     * 识别/显示优先级：ColorPlay(`com.oplus.ocar`) > OPPO 百度车联 > 荣耀车联 > 通用 CarLife。
+     * `com.baidu.carlife.oppo` 是 ColorPlay 补丁包 `<queries>` 里声明的另一种 OPPO 引擎包，
+     * 0.1.0 漏了它；部分 ColorOS 版本装的是这一包，漏声明会让引擎探测恒为 none。
+     */
     val CANDIDATES =
         listOf(
             PRIMARY,
+            "com.baidu.carlife.oppo",
             "com.baidu.carlife.honor",
             "com.baidu.carlife",
         )
@@ -69,6 +74,7 @@ object CarLifeEngine {
     fun displayNameOf(pkg: String?): String? =
         when (pkg) {
             PRIMARY -> "ColorPlay ($PRIMARY)"
+            "com.baidu.carlife.oppo" -> "OPPO 车联 (com.baidu.carlife.oppo)"
             "com.baidu.carlife.honor" -> "荣耀车联 (com.baidu.carlife.honor)"
             "com.baidu.carlife" -> "百度 CarLife (com.baidu.carlife)"
             else -> null

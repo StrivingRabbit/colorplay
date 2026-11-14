@@ -7,24 +7,28 @@
 > `com.oplus.ocar`）**——见 `util/CarLifeEngine.kt`。连接层永远是 CarPlay 协议
 > （手机冒充 iPhone），内容层调用手机上的 CarLife 引擎，符合「盒子只有 CarPlay」的约束。
 > 引擎识别日志按 ColorPlay > 荣耀车联 > 通用 CarLife 排序；**劫持本身只认 127.0.0.1 的
-> 7240 端口**，实际接管哪个引擎取决于谁在监听，与包名无关。**实验性质**：OPPO 引擎的端口
-> 行为、画布协商、音频通道均未真车验证，详见交付说明。
+> 7240 端口**，实际接管哪个引擎取决于谁在监听，与包名无关。**实验性质**：0.1.0 已实机
+> 连上 CarPlay 盒子但黑屏；0.1.1 补上引擎自动拉起，画面链路仍待真车回归，详见交付说明。
 >
-> **ColorPlay APK 必须保持安装**（它就是引擎）；两者包名不同，可共存。
+> **两个包、两个角色**：`com.colorplay.app` = ColorPlay 补丁主控（守护 / 自动拉起），
+> `com.oplus.ocar` = 原厂 Car+，真正的 CarLife 引擎（监听 7240，本包探测与拉起的目标）。
+> 两者都必须安装；本包 `com.emxxme.colorplaynext` 与它们共存。
 
 ## 本分支当前状态（速查）
 
 | 项 | 值 |
 | --- | --- |
 | 应用名 / 包名 | `ColorPlay Next` / `com.emxxme.colorplaynext` |
-| 版本 | `0.1.0` / versionCode `100`（0.x = 实验阶段） |
+| 版本 | `0.1.1` / versionCode `101`（0.x = 实验阶段；0.1.0 用户已装机，按规范 +1） |
 | 代码基线 | 上游 CarPToCarL `1.2.38` |
 | 画面 / 音频来源 | 本地劫持 CarLife 引擎（v3 起默认开启、唯一来源），优先 ColorPlay `com.oplus.ocar` |
-| 引擎识别 | `util/CarLifeEngine.kt` + `CARLIFE_ENGINE: detected=` 日志；三个候选包名已声明进 `<queries>` |
+| 引擎自动拉起 | 0.1.1 新增：7240 不通时按 0/3/6/12/20/30s 退避拉起 Car+ / 车联，单轮 6 次、单代 10 次后收手；设置里可关；日志前缀 `CARLIFE_LAUNCH:` |
+| 启动图标 | 0.1.1 起使用 ColorPlay 的 `ic_launcher*`（五档 PNG + adaptive XML） |
+| 引擎识别 | `util/CarLifeEngine.kt` + `CARLIFE_ENGINE: detected=` 日志；四个候选包名（含 `com.baidu.carlife.oppo`）已声明进 `<queries>` |
 | 签名 | 独立证书 `CN=colorPlay-next`（**后续更新不可换证书**），keystore 不入库 |
 | 构建 | JDK 17 + Gradle 8.13 + AGP 8.7.3；本机需给 JVM 传代理参数，见第六节 |
-| 交付 | 仓库外的《colorPlay-next-0.1.0 版本说明.md》与同名 APK；**本分支不提供上游 APK 下载** |
-| 验证状态 | 编译 / 单测 / 验签 / badging 通过；**装机、真车、盒子联调全部未做** |
+| 交付 | 仓库外的《ColorPlay Next-0.1.1 版本说明.md》与同名 APK（0.1.0 旧包保留不追溯改名）；**本分支不提供上游 APK 下载** |
+| 验证状态 | 0.1.0 已装机、CarPlay 协议连上盒子但**黑屏**；0.1.1 编译 / 694 单测 / 验签 / badging / 合规通过，**自动拉起后的画面结果未真车回归** |
 
 > **以下为上游 CarPToCarL 1.2.38 原始文档存档**：其中的版本号、应用名、包名、下载直链、
 > 引擎描述与工具链说明一律指上游，不代表本分支；凡与上方速查表冲突，以速查表为准。

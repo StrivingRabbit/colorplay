@@ -25,11 +25,11 @@ object AppVersion {
      * 白白跑了一轮实车（日志里 0x4E09 还在发「未知设备」，那两项修复其实没装）。
      * 每次打测试包改这里的值；正式发版前清空。
      *
-     * 0.1.0 经两轮 review + 补充修复后**同 versionCode 重建**，这里标 `r4`：
-     * 启动日志显示 `0.1.0 #r4`，可与初版 0.1.0、中间重建 `r2`/`r3` 的日志区分
-     * （四者 versionName/versionCode 完全相同）。
+     * 0.1.0 经两轮 review + 补报修复共四次同 code 重建，用 `r2`/`r3`/`r4` 区分。
+     * 0.1.1 是**用户已装机 0.1.0 之后的新版本**（versionName/versionCode 已变），
+     * 日志头自带版本号即可区分，构建标记清空。
      */
-    const val BUILD_TAG = "r4"
+    const val BUILD_TAG = ""
 
     @Volatile
     private var cached: String? = null

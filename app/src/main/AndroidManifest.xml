@@ -55,12 +55,13 @@
         <package android:name="com.autonavi.amapauto" />
         <package android:name="com.autonavi.minimap" />
         <!--
-         本机 CarLife 引擎识别（util/CarLifeEngine.kt）用 getPackageInfo 查询这三个包名。
+         本机 CarLife 引擎识别（util/CarLifeEngine.kt）用 getPackageInfo 查询这四个包名。
          targetSdk 34 的包可见性下，没在 <queries> 声明就一律抛 NameNotFoundException，
          日志会恒为 CARLIFE_ENGINE: detected=none；只靠下面的 LAUNCHER intent 不够
          （引擎未必有桌面入口）。这里必须与 CarLifeEngine.CANDIDATES 保持同步。
         -->
         <package android:name="com.oplus.ocar" />
+        <package android:name="com.baidu.carlife.oppo" />
         <package android:name="com.baidu.carlife.honor" />
         <package android:name="com.baidu.carlife" />
         <!-- 应用桌面需要枚举全部可启动应用（Android 11+ 包可见性） -->

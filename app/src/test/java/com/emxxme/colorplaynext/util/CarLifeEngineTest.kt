@@ -28,6 +28,10 @@ class CarLifeEngineTest {
             CarLifeEngine.displayNameOf("com.baidu.carlife.honor"),
         )
         assertEquals(
+            "OPPO 车联 (com.baidu.carlife.oppo)",
+            CarLifeEngine.displayNameOf("com.baidu.carlife.oppo"),
+        )
+        assertEquals(
             "百度 CarLife (com.baidu.carlife)",
             CarLifeEngine.displayNameOf("com.baidu.carlife"),
         )
@@ -42,7 +46,8 @@ class CarLifeEngineTest {
     @Test
     fun candidatesMustStartWithPrimary() {
         assertEquals(CarLifeEngine.PRIMARY, CarLifeEngine.CANDIDATES.first())
-        assertEquals(3, CarLifeEngine.CANDIDATES.size)
+        assertEquals(4, CarLifeEngine.CANDIDATES.size)
+        assertEquals("com.baidu.carlife.oppo", CarLifeEngine.CANDIDATES[1])
     }
 
     @Test

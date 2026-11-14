@@ -1,8 +1,10 @@
 package com.emxxme.colorplaynext.carlife
 
 import android.content.Context
+import android.os.SystemClock
 import com.emxxme.colorplaynext.media.MediaSessionsState
 import com.emxxme.colorplaynext.util.CarLifeEngine
+import com.emxxme.colorplaynext.util.CarLifeLauncher
 import com.emxxme.colorplaynext.video.FirstFramePolicy
 import com.emxxme.colorplaynext.video.VideoSender
 import java.net.InetSocketAddress
@@ -19,24 +21,32 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * 方向变更史（**别按旧注释理解当前状态**）：2026-10-24 一度改为「自绘桌面」并把本模块
  * 降级为 opt-in（v2 迁移），随后自绘桌面被移除、v3 迁移把劫持一次性改回默认开启。
- * **当前状态（ColorPlay Next 0.1.0）：本地劫持是唯一画面/音频来源，默认开启**
+ * **当前状态（ColorPlay Next 0.1.1）：本地劫持是唯一画面/音频来源，默认开启**
  * （见 isEnabled() 的默认值与下方 v3 迁移标记）；关掉 = 永远黑屏。
  * 三个 KEY_MIGRATED_* 只是老安装的一次性迁移标记，不是当前的开关逻辑。
  *
- * 劫持**先于**车机会话启动：
+ * 劫持**先于**车机会话启动（0.1.1 起会自动拉起引擎）：
  *
  * ```
- * 打开 App → prewarm()：只起一个「守候线程」，**不拉起 CarLife+**
- * 你手动打开 CarLife+ 点「无线连接」→ 7240 开始监听
+ * 打开 App → prewarm()：起守候线程 + 自动拉起本机 CarLife 引擎（可关）
+ * 引擎进入无线连接态 → 7240 开始监听
  *          → 守候线程发现端口 → 冒充车机连上去 → 收到 H.264 并缓存最近一个 GOP
  * 点「连接车机」→ 会话 RECORD → startPassthrough() → attach()：把缓存 GOP 灌进去
  *          → 之后每帧实时直通（不重编码）
  * ```
+ *
+ * 上游 CarPToCarL 0.2.14 曾把自动拉起回滚掉（荣耀 8.8.5 在本地伪车机场景下只推
+ * 欢迎页静止帧）；但用户 2026-11-14 实机确认 **ColorPlay 能自动拉起 OPPO Car+**，
+ * 且 ColorPlay Next 0.1.0 因「引擎没起来」黑屏，故 0.1.1 加回自动拉起，并保留开关
+ * 供真机对照。详见 [com.emxxme.colorplaynext.util.CarLifeLauncher]。
  */
 object CarLifeHijack {
 
     private const val PREFS = "settings"
     private const val KEY_ENABLED = "carlife_hijack_enabled"
+
+    /** 0.1.1：7240 不通时自动拉起本机 CarLife 引擎（默认开，可关掉做真机对照）。 */
+    private const val KEY_AUTO_LAUNCH = "carlife_auto_launch_engine"
 
     /** 向 CarLife 引擎申请的编码帧率（60 = 跟手，30 = 省电）。 */
     private const val KEY_FPS = "carlife_fps"
@@ -131,6 +141,18 @@ object CarLifeHijack {
 
     /** 本代是否仍有效：worker / watchdog 的所有循环条件统一走这里。 */
     private fun alive(myGen: Int): Boolean = running.get() && generation.get() == myGen
+
+    // ---- 自动拉起预算（仅守候线程读写；prewarmLocked 在 Thread.start() 之前复位，安全发布）----
+    /** 本轮「7240 不通」已拉起次数；端口一通就清零，供下一轮掉线重新拉起。 */
+    private var launchAttempts = 0
+
+    /** 本代累计拉起次数，永不因端口恢复而清零：防止引擎起来又立刻掉线的无限循环。 */
+    private var launchAttemptsTotal = 0
+    private var lastLaunchAtMs = 0L
+    private var launchGaveUp = false
+
+    /** 单代最多拉起次数（>= 单轮上限，留出一次掉线重拉）。 */
+    private const val MAX_LAUNCH_TOTAL = 10
 
     /**
      * 向 CarLife 引擎申请的编码帧率（98311 的 fps 字段 + 98316 帧率变更）。
@@ -513,6 +535,16 @@ object CarLifeHijack {
             .putBoolean(KEY_ENABLED, enabled).apply()
     }
 
+    /** 自动拉起开关：默认开。关掉后守候线程只等 7240，不再启动任何引擎组件。 */
+    fun isAutoLaunchEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_LAUNCH, true)
+
+    fun setAutoLaunchEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_AUTO_LAUNCH, enabled).apply()
+    }
+
     /**
      * 开始守候本机 CarLife 引擎（**不拉起任何应用**，也不需要视频会话）。
      *
@@ -608,6 +640,18 @@ object CarLifeHijack {
             ?.takeIf { it.isNotEmpty() }
             ?: CarLifeProtocol.FRAME_RATE_PROBE_IDS
 
+        // 本代拉起预算复位（stop→prewarm 交错时旧 worker 由 generation 守卫挡住）。
+        launchAttempts = 0
+        launchAttemptsTotal = 0
+        lastLaunchAtMs = 0L
+        launchGaveUp = false
+        val autoLaunch = isAutoLaunchEnabled(appCtx)
+        val launchTargets = CarLifeLauncher.installedTargets(appCtx)
+        log(
+            "CARLIFE_LAUNCH: 自动拉起=" + (if (autoLaunch) "开" else "关（纯守候）") +
+                " 候选=" + CarLifeLauncher.describe(launchTargets) +
+                " 单轮上限=" + CarLifeLauncher.MAX_ATTEMPTS + " 本代上限=" + MAX_LAUNCH_TOTAL,
+        )
         worker = Thread({ workerLoop() }, "carlife-hijack").apply {
             isDaemon = true
             start()
@@ -791,25 +835,31 @@ object CarLifeHijack {
         val myGen = generation.get()
         var announcedWait = false
         while (alive(myGen)) {
-            // 2026-10-25 回滚：**不再自动拉起** CarLife 引擎。
-            // 自动拉起（bindService / startForegroundService / CarlifeActivity）实测能让
-            // 引擎起来并监听 7240，但拿不到荣耀的画面源——引擎只会把「荣耀车联 Powered by
-            // MagicOS」欢迎页反复编码送过来（恒定 ~10KB 静止帧），车机侧表现为
-            // 「连接成功但长时间没画面」。真实画面必须由荣耀车联自己创建虚拟屏后才有，
-            // 所以改回：用户手动打开 ColorPlay（Car+）或荣耀车联、点「无线连接」，本线程只负责守候并接管。
+            // 0.1.1：7240 不通时自动拉起引擎（带退避 / 次数上限 / 收手）。
+            // 上游 2026-10-25 曾回滚自动拉起，理由是荣耀 8.8.5 在本地伪车机场景下只推
+            // 欢迎页 ~10KB 静止帧；但用户实机确认 OPPO Car+ 能被 ColorPlay 自动拉起，
+            // 且 0.1.0 因引擎没起来黑屏，因此这里加回，并用开关保留「纯守候」对照路径。
+            // 拉起成功 ≠ 有画面：判据始终只有 7240 是否监听 + 是否收到真实帧。
             if (!portListening(CarLifeProtocol.PORT_CMD)) {
                 hasVideo = false
                 if (!announcedWait) {
                     announcedWait = true
                     logSink?.invoke(
                         "CARLIFE: 7240 未监听，等待本机 CarLife 引擎启动" +
-                            "（请打开 ColorPlay/Car+ 并进入「无线连接」监听态；荣耀车联同理，端口一开立即接管）",
+                            "（自动拉起" +
+                            (if (appContext?.let { isAutoLaunchEnabled(it) } == true) "已开启" else "已关闭") +
+                            "；端口一开立即接管）",
                     )
                 }
+                maybeAutoLaunch(myGen)
                 if (!sleep(1500)) break // 被中断（stop）→ 退出本代，别让中断标志造成空转
                 continue
             }
             announcedWait = false
+            // 端口已监听：本轮拉起预算清零，但本代累计不清零（防掉线重连无限拉起）。
+            launchAttempts = 0
+            lastLaunchAtMs = 0L
+            launchGaveUp = false
             val sink = CarLifeAudioSink(logSink ?: {})
             audioSink = sink
             // 导航播报走 TTS 通道（9241）：独立 sink、不参与暂停丢弃（见字段注释）
@@ -901,6 +951,55 @@ object CarLifeHijack {
             if (!alive(myGen)) break
             if (!sleep(1500)) break
         }
+    }
+
+    /**
+     * 7240 不通时按退避拉起引擎。
+     *
+     * 三条护栏（缺一不可）：
+     * 1. `alive(myGen)` —— stop() 之后旧 worker 一律不再拉起；
+     * 2. 单轮最大 [CarLifeLauncher.MAX_ATTEMPTS] 次、单代最大 [MAX_LAUNCH_TOTAL] 次，
+     *    超出只打印一次「收手」，继续等端口但不再 startActivity；
+     * 3. 每次拉起都经 [CarLifeLauncher.launch] 逐候选 try/catch，任一成功即停。
+     *
+     * 不做「拉起成功就认为引擎就绪」的判断：Android 12+ 后台 Activity 启动会被静默
+     * 拦截（startActivity 正常返回），唯一可信判据仍是 7240 是否监听。
+     */
+    private fun maybeAutoLaunch(myGen: Int) {
+        if (!alive(myGen)) return
+        val ctx = appContext ?: return
+        if (!isAutoLaunchEnabled(ctx)) return
+        if (launchAttemptsTotal >= MAX_LAUNCH_TOTAL) {
+            if (!launchGaveUp) {
+                launchGaveUp = true
+                logSink?.invoke(
+                    "CARLIFE_LAUNCH: 本代累计拉起 $launchAttemptsTotal 次仍无稳定引擎，收手。" +
+                        "请手动打开 Car+ / 车联并进入「无线连接」",
+                )
+            }
+            return
+        }
+        val delay = CarLifeLauncher.delayBeforeAttempt(launchAttempts)
+        if (delay < 0L) {
+            if (!launchGaveUp) {
+                launchGaveUp = true
+                logSink?.invoke(
+                    "CARLIFE_LAUNCH: 连续 ${CarLifeLauncher.MAX_ATTEMPTS} 次拉起后 7240 仍未监听，收手。" +
+                        "请手动打开 Car+ / 车联并进入「无线连接」（可在设置里关掉自动拉起做对照）",
+                )
+            }
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (launchAttempts > 0 && now - lastLaunchAtMs < delay) return
+        lastLaunchAtMs = now
+        launchAttempts++
+        launchAttemptsTotal++
+        logSink?.invoke(
+            "CARLIFE_LAUNCH: 第 $launchAttempts/${CarLifeLauncher.MAX_ATTEMPTS} 次拉起" +
+                "（本代累计 $launchAttemptsTotal/$MAX_LAUNCH_TOTAL）",
+        )
+        CarLifeLauncher.launch(ctx, log = logSink ?: {})
     }
 
     /**

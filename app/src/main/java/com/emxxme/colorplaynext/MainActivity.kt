@@ -43,6 +43,7 @@ import com.emxxme.colorplaynext.carlife.CarLifeHijack
 import com.emxxme.colorplaynext.input.CarInputClient
 import com.emxxme.colorplaynext.input.TouchRouter
 import com.emxxme.colorplaynext.launcher.VirtualLauncher
+import com.emxxme.colorplaynext.util.CarLifeLauncher
 import com.emxxme.colorplaynext.launcher.settings.AppOrientationCompat
 import com.emxxme.colorplaynext.launcher.settings.AutoConnectPrefs
 import com.emxxme.colorplaynext.launcher.settings.DisplayPrefs
@@ -717,6 +718,16 @@ class MainActivity : AppCompatActivity() {
             ) {
                 permissionLauncher.launch("android.permission.POST_NOTIFICATIONS")
             }
+            // 0.1.1：连接启动这一刻 App 必在前台，且 CarPlayService 马上进前台服务态
+            // （进程不会因 Car+ 切到前台而被冻掉）——这是最可靠的补拉时机。
+            // 只在引擎尚未接管时补一次，避免把已经在投屏的 Car+ 反复弹到前台。
+            if (CarLifeHijack.isEnabled(this) &&
+                CarLifeHijack.isAutoLaunchEnabled(this) &&
+                !CarLifeHijack.isActive
+            ) {
+                log("CARLIFE_LAUNCH: 连接启动时引擎尚未接管，前台补一次拉起")
+                CarLifeLauncher.launch(this) { line -> log(line) }
+            }
             SessionController.startConnection(this)
         }
     }
@@ -741,15 +752,15 @@ class MainActivity : AppCompatActivity() {
 
         deviceSubtitle = findViewById(R.id.deviceSubtitle)
         carLifeStatus = findViewById(R.id.carLifeStatus)
-        // 状态行兼作「启动守候」入口：不拉起任何应用，只是重新盯 7240 端口。
+        // 状态行兼作「启动守候」入口：重新盯 7240 端口（自动拉起由守候线程负责）。
         // 判断必须用 isWatching（守候线程是否在跑）而不是 isActive（是否已连上引擎）：
         // 引擎没开时 isActive=false 但线程一直在守候，用 isActive 会打印「已重启」却
         // 被 prewarm 的 running 短路，实际什么都没做。已在跑时不强制 stop()，避免打断握手。
         carLifeStatus.setOnClickListener {
             if (CarLifeHijack.isWatching) {
-                log("CARLIFE: 守候线程已在运行，等待引擎监听 7240（请确认已在 ColorPlay/Car+ 点过「无线连接」）")
+                log("CARLIFE: 守候线程已在运行，等待引擎监听 7240（自动拉起见 CARLIFE_LAUNCH 日志）")
             } else {
-                log("CARLIFE: 手动启动守候（等待你打开 ColorPlay/Car+ 的无线连接）")
+                log("CARLIFE: 手动启动守候（7240 不通时会自动拉起本机引擎）")
                 val started = CarLifeHijack.prewarm(applicationContext) { line -> runOnUiThread { log(line) } }
                 if (!started) log("CARLIFE: 守候启动失败，本轮不会有车机画面（见回滚日志）")
             }
@@ -1303,7 +1314,8 @@ class MainActivity : AppCompatActivity() {
         CarInputClient.logSink = { line -> log(line) }
 
         // 启动即开始守候 CarLife 端口 —— 车机画面的唯一来源（隐形屏已按用户要求移除）。
-        // **不自动拉起引擎**：由用户手动打开 ColorPlay（Car+）并点「无线连接」，端口一开即接管。
+        // 0.1.1：守候线程在 7240 不通时会自动拉起本机引擎（设置里可关），首轮拉起
+        // 特意放在 App 前台路径上，避开 Android 12+ 对后台 startActivity 的静默拦截。
         if (CarLifeHijack.isEnabled(this)) {
             mainHandler.postDelayed(
                 {
@@ -1650,11 +1662,14 @@ class MainActivity : AppCompatActivity() {
             val running = CarLifeHijack.isActive
             hijackNote.text =
                 when {
-                    !hijackSwitch.isChecked ->
-                        "开启后每次连接都会优先尝试：需先在荣耀车联里进入「无线 WLAN 连接」并停在" +
-                            "「正在连接」；1.5 秒内接管不到会自动回退隐形屏。"
+                    !hijackSwitch.isChecked -> "关闭后不会有车机画面（本地劫持是唯一画面来源）。"
                     running -> "已生效：当前画面来自手机原生 CarLife（触控经 CarLife 通道回传）。"
-                    else -> "已开启。请在手机上手动打开 CarLife+ 并点「无线连接」，端口一开即自动接管。"
+                    else ->
+                        if (CarLifeHijack.isAutoLaunchEnabled(ctx)) {
+                            "已开启：7240 不通时会自动拉起 Car+ / 车联；若仍无画面请看 CARLIFE_LAUNCH 日志。"
+                        } else {
+                            "已开启（自动拉起已关）：请手动打开 Car+ / 车联并进入「无线连接」。"
+                        }
                 }
         }
         refreshHijackNote()
@@ -1663,6 +1678,36 @@ class MainActivity : AppCompatActivity() {
             refreshHijackNote()
             snack(
                 if (checked) "本地 CarLife 劫持已开启（下次连接起效）" else "本地 CarLife 劫持已关闭",
+            )
+        }
+
+        // 0.1.1 自动拉起开关 + 手动立即拉起（手动入口保证在 App 前台发起，不受后台启动限制）。
+        val autoLaunchSwitch = findViewById<SwitchCompat>(R.id.switchAutoLaunchEngine)
+        val autoLaunchNote = findViewById<TextView>(R.id.autoLaunchNote)
+        val btnLaunchEngineNow = findViewById<TextView>(R.id.btnLaunchEngineNow)
+        autoLaunchSwitch.isChecked = CarLifeHijack.isAutoLaunchEnabled(ctx)
+
+        fun refreshAutoLaunchNote() {
+            autoLaunchNote.text =
+                if (autoLaunchSwitch.isChecked) {
+                    "7240 不通时按 0/3/6/12/20/30 秒退避拉起，最多 6 次后收手；关掉可手动打开引擎做对照。"
+                } else {
+                    "已关闭：只守候端口，不启动任何引擎组件。请手动打开 Car+ / 车联进入「无线连接」。"
+                }
+        }
+        refreshAutoLaunchNote()
+        autoLaunchSwitch.setOnCheckedChangeListener { _, checked ->
+            CarLifeHijack.setAutoLaunchEnabled(ctx, checked)
+            refreshAutoLaunchNote()
+            refreshHijackNote()
+            log("CARLIFE_LAUNCH: 自动拉起已" + (if (checked) "开启" else "关闭") + "（守候线程下一轮生效）")
+            snack(if (checked) "自动拉起引擎已开启" else "自动拉起引擎已关闭")
+        }
+        btnLaunchEngineNow.setOnClickListener {
+            log("CARLIFE_LAUNCH: 用户手动触发立即拉起")
+            val target = CarLifeLauncher.launch(ctx) { line -> log(line) }
+            snack(
+                if (target != null) "已发起拉起 ${target.label}，等待 7240 监听" else "未找到可拉起的引擎，请看日志",
             )
         }
 
