@@ -16,7 +16,7 @@ class CarLifeLauncherTest {
 
     @Test
     fun targetPackagesMatchEngineCandidatesSoQueriesStayInSync() {
-        // <queries> 只声明了这三个包名；新增/改名必须同步改 manifest，否则
+        // <queries> 声明了这四个包名；新增/改名必须同步改 manifest，否则
         // targetSdk 34 下 installedTargets 恒为空，自动拉起静默失效。
         assertEquals(
             CarLifeEngine.CANDIDATES,

@@ -2,9 +2,11 @@ package com.emxxme.colorplaynext.carlife
 
 import android.content.Context
 import android.os.SystemClock
+import com.emxxme.colorplaynext.bt.AppUiPresence
 import com.emxxme.colorplaynext.media.MediaSessionsState
 import com.emxxme.colorplaynext.util.CarLifeEngine
 import com.emxxme.colorplaynext.util.CarLifeLauncher
+import com.emxxme.colorplaynext.util.LaunchBudget
 import com.emxxme.colorplaynext.video.FirstFramePolicy
 import com.emxxme.colorplaynext.video.VideoSender
 import java.net.InetSocketAddress
@@ -21,11 +23,11 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * 方向变更史（**别按旧注释理解当前状态**）：2026-10-24 一度改为「自绘桌面」并把本模块
  * 降级为 opt-in（v2 迁移），随后自绘桌面被移除、v3 迁移把劫持一次性改回默认开启。
- * **当前状态（ColorPlay Next 0.1.1）：本地劫持是唯一画面/音频来源，默认开启**
+ * **当前状态（ColorPlay Next 0.1.2）：本地劫持是唯一画面/音频来源，默认开启**
  * （见 isEnabled() 的默认值与下方 v3 迁移标记）；关掉 = 永远黑屏。
  * 三个 KEY_MIGRATED_* 只是老安装的一次性迁移标记，不是当前的开关逻辑。
  *
- * 劫持**先于**车机会话启动（0.1.1 起会自动拉起引擎）：
+ * 劫持**先于**车机会话启动（0.1.1 起自动拉起引擎，0.1.2 补前台补拉与预算状态机）：
  *
  * ```
  * 打开 App → prewarm()：起守候线程 + 自动拉起本机 CarLife 引擎（可关）
@@ -142,17 +144,41 @@ object CarLifeHijack {
     /** 本代是否仍有效：worker / watchdog 的所有循环条件统一走这里。 */
     private fun alive(myGen: Int): Boolean = running.get() && generation.get() == myGen
 
-    // ---- 自动拉起预算（仅守候线程读写；prewarmLocked 在 Thread.start() 之前复位，安全发布）----
-    /** 本轮「7240 不通」已拉起次数；端口一通就清零，供下一轮掉线重新拉起。 */
-    private var launchAttempts = 0
+    // ---- 自动拉起预算（0.1.2 起收敛到 util.LaunchBudget，内部 @Synchronized）----
+    /** 退避 / 单轮上限 / 单代上限 / 收手日志去重的唯一状态源。 */
+    private val launchBudget = LaunchBudget()
 
-    /** 本代累计拉起次数，永不因端口恢复而清零：防止引擎起来又立刻掉线的无限循环。 */
-    private var launchAttemptsTotal = 0
-    private var lastLaunchAtMs = 0L
-    private var launchGaveUp = false
+    /** 7240 此刻是否监听过：供前台补拉判断「要不要再动引擎」，纯内存，不做主线程 I/O。 */
+    private val portUp = AtomicBoolean(false)
 
-    /** 单代最多拉起次数（>= 单轮上限，留出一次掉线重拉）。 */
-    private const val MAX_LAUNCH_TOTAL = 10
+    /**
+     * [prewarm] / [stop] 的状态迁移互斥锁（0.1.2 复审修）。
+     * 只保护「代次 / running / worker / listener / 各缓存字段」的原子切换；
+     * 锁内**禁止** socket 探测、binder 查询、startActivity 与无限等待。
+     */
+    private val lifecycleLock = Any()
+
+    /** 前台预算重置的节流：避免用户从 Car+ 来回切换时每轮 onResume 都把引擎再弹到前台。 */
+    @Volatile
+    private var lastForegroundResetAtMs = 0L
+    private const val FOREGROUND_RESET_MIN_INTERVAL_MS = 10_000L
+
+    /** 所有「前台主动拉起」入口共用的节流：连点按钮 / 连点连接都不重复弹 Car+。 */
+    @Volatile
+    private var lastForegroundLaunchAtMs = 0L
+    private const val FOREGROUND_LAUNCH_MIN_INTERVAL_MS = 5_000L
+
+    /** 后台跳过拉起的提示节流：worker 每 1.5s 一轮，不能每轮刷一条。 */
+    @Volatile
+    private var lastBackgroundSkipLogAtMs = 0L
+    private const val BACKGROUND_SKIP_LOG_INTERVAL_MS = 60_000L
+
+    /**
+     * 跨会话回调的代次令牌（0.1.2 护栏）。旧 `CarLifeHuClient` 的读线程在 `stop()` 之后
+     * 仍可能把一帧 / 一次音频门控回调投递进来（closeAll 不 join 读线程），污染新会话的
+     * `hasVideo` / `stallSince` / `spsPps`。每建一条新会话就换一个号，旧回调一律丢弃。
+     */
+    private val frameEpoch = AtomicInteger(0)
 
     /**
      * 向 CarLife 引擎申请的编码帧率（98311 的 fps 字段 + 98316 帧率变更）。
@@ -546,13 +572,141 @@ object CarLifeHijack {
     }
 
     /**
-     * 开始守候本机 CarLife 引擎（**不拉起任何应用**，也不需要视频会话）。
+     * App **从后台回到前台**时调用（0.1.2，由 [com.emxxme.colorplaynext.MainActivity]
+     * 的 onResume 在 `wasInBackground` 命中时触发；首次启动不触发）。
      *
-     * 只在后台轮询 7240：用户在引擎（ColorPlay Next 主目标 = ColorPlay/`com.oplus.ocar`，
-     * 荣耀车联同样可用）里点「无线连接」后端口一开就被接管。
+     * 为什么必须有：0.1.1 的守候线程在后台照样发拉起请求（会被系统静默拦截），这些
+     * 注定无效的尝试把「本代 10 次」预算吃光，等用户把 App 带回前台时日志已经停在
+     * 「收手」，只能重启 App。0.1.2 已让守候线程**只在界面前台时发起**（见
+     * [maybeAutoLaunch]），这里再按「新用户意图」复位预算，让回到前台后仍有额度可试。
+     *
+     * **这里不主动 startActivity**：界面回到前台后守候线程自己会在下一轮发起；若此处
+     * 再补一次就是重复拉起。Car+ 被弹到前台后本 App 的 `isVisible` 变 false，守候线程
+     * 随即停止发起，所以不会形成「切回 App 就被弹走」的循环。10 秒节流再加一层保护。
+     *
+     * 条件：守候在跑、两个开关都开、引擎尚未接管、7240 此刻不通。`portUp` 是纯内存
+     * 标志，主线程不做 socket 探测。
+     */
+    fun onUiForeground(context: Context) {
+        if (!running.get() || !isEnabled(context) || !isAutoLaunchEnabled(context)) return
+        if (isActive || portUp.get()) return
+        val now = SystemClock.elapsedRealtime()
+        // 0.1.2 复审修：初值 0L 时不能拿 elapsedRealtime() 与窗口长度比较后直接拦截，
+        // 必须先把「从未重置过」当例外；否则开机 10 秒内的首次回前台会被误挡。
+        if (lastForegroundResetAtMs != 0L &&
+            now - lastForegroundResetAtMs < FOREGROUND_RESET_MIN_INTERVAL_MS
+        ) {
+            return
+        }
+        lastForegroundResetAtMs = now
+        launchBudget.onForegroundIntent()
+        logSink?.invoke(
+            "CARLIFE_LAUNCH: 界面回到前台，按新意图重置拉起预算（" + launchBudget.snapshot() +
+                "）；守候线程仅在界面前台期间发起拉起",
+        )
+    }
+
+    /**
+     * 用户**明确点「连接车机」**时的前台补拉（0.1.2 起唯一主动补拉入口）。
+     *
+     * 与 [onUiForeground] 分开：点连接是一次明确意图，值得真的发起一次 startActivity；
+     * 同时复位预算，避免连接启动前守候线程已把额度耗光。引擎已接管 / 7240 已监听时不动，
+     * 免得把正在投屏的 Car+ 反复弹到前台。
+     */
+    fun launchOnceFromForeground(context: Context) {
+        if (!running.get() || !isEnabled(context) || !isAutoLaunchEnabled(context)) return
+        if (isActive || portUp.get()) return
+        if (!consumeForegroundLaunchSlot()) return
+        val now = SystemClock.elapsedRealtime()
+        lastForegroundResetAtMs = now // 与 onResume 共用 10s 窗口
+        launchBudget.onForegroundIntent()
+        // 本次已自己发起，守候线程别在 1.5s 后又拉一次（0.1.2 复审 M2）。
+        launchBudget.noteExternalLaunch(now)
+        logSink?.invoke(
+            "CARLIFE_LAUNCH: 连接启动时引擎尚未接管，前台补一次拉起（预算已复位：" +
+                launchBudget.snapshot() + "）",
+        )
+        CarLifeLauncher.launch(context.applicationContext, log = logSink ?: {})
+    }
+
+    /**
+     * 设置页「立即拉起引擎」按钮的**唯一**入口（0.1.2）。
+     *
+     * 与自动拉起的区别，写清楚免得日后被「合并」掉：
+     * - 用户手动点击本来就该**不受自动拉起开关限制**（关掉开关做对照时，手动拉起正是
+     *   需要的操作），所以这里不检查 [isAutoLaunchEnabled]；设置页的说明文案也据此写；
+     * - 不复位、不消耗 [LaunchBudget]（手动动作不该改写自动重试的账）；
+     * - 仍然检查「劫持总开关 / 引擎已接管 / 7240 已监听」，并与 [launchOnceFromForeground]
+     *   共用 5 秒节流，避免连点把 Car+ 弹好几次。
+     */
+    fun launchManuallyFromUi(context: Context): ManualLaunchResult {
+        if (!isEnabled(context)) return ManualLaunchResult.DISABLED
+        if (isActive || portUp.get()) return ManualLaunchResult.ALREADY_UP
+        if (!consumeForegroundLaunchSlot()) return ManualLaunchResult.THROTTLED
+        launchBudget.noteExternalLaunch(SystemClock.elapsedRealtime())
+        logSink?.invoke(
+            "CARLIFE_LAUNCH: 用户手动触发立即拉起（不受自动拉起开关限制，" +
+                "不改动自动预算的累计次数）",
+        )
+        val launched = CarLifeLauncher.launch(context.applicationContext, log = logSink ?: {})
+        return if (launched != null) ManualLaunchResult.LAUNCHED else ManualLaunchResult.NO_TARGET
+    }
+
+    /** 「立即拉起引擎」按钮的真实结果，供 UI 给出不撒谎的提示。 */
+    enum class ManualLaunchResult {
+        LAUNCHED,
+        NO_TARGET,
+        THROTTLED,
+        ALREADY_UP,
+        DISABLED,
+    }
+
+    /** 两个前台主动拉起入口共用的节流；命中即消费一次额度，不是一段时间。 */
+    private fun consumeForegroundLaunchSlot(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        // 锁内只改一个 long，日志移到锁外（logSink 可能走 runOnUiThread，不能在锁里调）。
+        val allowed =
+            synchronized(launchSlotLock) {
+                val never = lastForegroundLaunchAtMs == 0L
+                if (!never && now - lastForegroundLaunchAtMs < FOREGROUND_LAUNCH_MIN_INTERVAL_MS) {
+                    false
+                } else {
+                    lastForegroundLaunchAtMs = now
+                    true
+                }
+            }
+        if (!allowed) logSink?.invoke("CARLIFE_LAUNCH: 5 秒内已发起过前台拉起，忽略重复触发")
+        return allowed
+    }
+
+    private val launchSlotLock = Any()
+
+    /** 7240 此刻是否已监听（纯内存标志，供 UI 与前台入口判断，不做主线程 socket 探测）。 */
+    val isPortUp: Boolean get() = portUp.get()
+
+    /** 首页状态行用的一行自证：只陈述开关与预算事实，不宣称「已拉起 / 已成功」。 */
+    fun launchStatusLine(context: Context): String =
+        when {
+            !isEnabled(context) -> "本地劫持已关闭"
+            !isAutoLaunchEnabled(context) -> "自动拉起已关（纯守候）"
+            isActive || portUp.get() -> "引擎已接管"
+            else -> "自动拉起${launchBudget.snapshot()}（详见 CARLIFE_LAUNCH 日志）"
+        }
+
+    /**
+     * 开始守候本机 CarLife 引擎（不需要视频会话；**0.1.1 起会在 7240 不通时自动拉起引擎**）。
+     *
+     * 后台线程轮询 7240：端口不通时按 [LaunchBudget] 的退避预算跨包拉起引擎组件
+     * （可用 [setAutoLaunchEnabled] 关掉，回到「只等用户手动进引擎点无线连接」的旧行为）；
+     * 端口一开就被接管。拉起成功不等于引擎已就绪，更不能等于有画面。
      * 可在 App 启动时调用；重复调用安全（已在跑返回 true，并发调用只有一个真正初始化）。
      * 初始化失败返回 false 并回滚全部状态；成功只代表「守候线程已启动」，
      * 真正连上后 [isStreaming] 才变 true。
+     *
+     * **线程契约（0.1.2）**：[prewarm] 与 [stop] 共用 [lifecycleLock]，CAS 与初始化被
+     * 包在同一段临界区里，因此即使将来把任一入口搬到后台线程，也不会出现「stop 清理到
+     * 一半、prewarm 又把 worker/listener 挂上」的半初始化状态。两次 PackageManager
+     * 查询（probeLine / installedTargets）放在锁外，锁内不做 binder / socket / 无限等待。
      */
     fun prewarm(
         context: Context,
@@ -562,16 +716,24 @@ object CarLifeHijack {
         // 会直接 return，若识别只在 prewarmLocked 里，用户后装 ColorPlay 或首轮查询
         // 失败后日志将永远停在 detected=none。调用频率很低（启动 / 手动点击）。
         log("CARLIFE_ENGINE: " + CarLifeEngine.probeLine(context.applicationContext))
-        // 原子抢占：App 启动与设置开关可能同时调用，只允许一个起守候线程。
-        // 抢占后初始化若抛异常必须回滚：running 留在 true 会让后续 prewarm 一律短路返回
-        // true，而守候线程根本没起来（永久黑屏、日志里也没有痕迹）。
-        if (!running.compareAndSet(false, true)) return true
-        return try {
-            prewarmLocked(context, log)
-        } catch (t: Exception) {
-            stop()
-            log("CARLIFE: prewarm 失败，已回滚守候状态：${t.javaClass.simpleName}: ${t.message}")
-            false
+        // 候选查询同样放在锁外：getPackageInfo 是 binder，不能进生命周期锁。
+        val launchTargets = CarLifeLauncher.installedTargets(context.applicationContext, log)
+        return synchronized(lifecycleLock) {
+            // 原子抢占：只允许一个起守候线程。抢占后初始化若抛异常必须回滚：running
+            // 留在 true 会让后续 prewarm 一律短路返回 true，而守候线程根本没起来。
+            if (!running.compareAndSet(false, true)) {
+                return@synchronized true
+            }
+            try {
+                prewarmLocked(context, log, launchTargets)
+                true
+            } catch (t: Throwable) {
+                // 不能只接 Exception：Resources.NotFoundException / 某些 ROM 的 Error
+                // 同样会把 running 留在 true（永久黑屏且日志无痕）。stop() 可重入同一锁。
+                stop()
+                log("CARLIFE: prewarm 失败，已回滚守候状态：${t.javaClass.simpleName}: ${t.message}")
+                false
+            }
         }
     }
 
@@ -579,6 +741,7 @@ object CarLifeHijack {
     private fun prewarmLocked(
         context: Context,
         log: (String) -> Unit,
+        launchTargets: List<CarLifeLauncher.Target>,
     ): Boolean {
         logSink = log
         val appCtx = context.applicationContext
@@ -640,17 +803,19 @@ object CarLifeHijack {
             ?.takeIf { it.isNotEmpty() }
             ?: CarLifeProtocol.FRAME_RATE_PROBE_IDS
 
-        // 本代拉起预算复位（stop→prewarm 交错时旧 worker 由 generation 守卫挡住）。
-        launchAttempts = 0
-        launchAttemptsTotal = 0
-        lastLaunchAtMs = 0L
-        launchGaveUp = false
+        // 新一代预算复位（stop→prewarm 交错时旧 worker 由 generation 守卫挡住）。
+        // 必须在 Thread.start() 之前做，保证 worker 看到的是复位后的状态。
+        launchBudget.resetGeneration()
+        portUp.set(false)
+        lastForegroundResetAtMs = 0L
+        lastForegroundLaunchAtMs = 0L
         val autoLaunch = isAutoLaunchEnabled(appCtx)
-        val launchTargets = CarLifeLauncher.installedTargets(appCtx)
         log(
             "CARLIFE_LAUNCH: 自动拉起=" + (if (autoLaunch) "开" else "关（纯守候）") +
                 " 候选=" + CarLifeLauncher.describe(launchTargets) +
-                " 单轮上限=" + CarLifeLauncher.MAX_ATTEMPTS + " 本代上限=" + MAX_LAUNCH_TOTAL,
+                " 单轮上限=" + CarLifeLauncher.MAX_ATTEMPTS +
+                " 本代上限=" + LaunchBudget.DEFAULT_MAX_PER_GENERATION +
+                " " + launchBudget.snapshot(),
         )
         worker = Thread({ workerLoop() }, "carlife-hijack").apply {
             isDaemon = true
@@ -776,39 +941,55 @@ object CarLifeHijack {
         deliverWindowFrames = 0
     }
 
-    /** 完全停止（退出 App / 关闭开关）。 */
+    /**
+     * 完全停止（退出 App / 关闭开关）。
+     *
+     * 0.1.2 复审修：与 [prewarm] 共用 [lifecycleLock]。两段式——**锁内只做状态迁移**
+     * （作废代次、清空引用、复位字段），锁外才做 `stop()` / `interrupt+join` 这类慢操作。
+     * 这样 stop 清理到一半时，另一个线程不可能 CAS 成功后又把 worker / listener 挂上，
+     * 留下「running=true 但守候线程没起来」的半初始化状态。
+     */
     fun stop() {
-        generation.incrementAndGet() // 先作废上一代，再置 running=false
-        running.set(false)
+        var staleWorker: Thread? = null
+        var staleClient: CarLifeHuClient? = null
+        var staleAudio: CarLifeAudioSink? = null
+        var staleTts: CarLifeAudioSink? = null
+        synchronized(lifecycleLock) {
+            generation.incrementAndGet() // 先作废上一代，再置 running=false
+            frameEpoch.incrementAndGet() // 同时作废所有在途的旧会话回调
+            running.set(false)
+            portUp.set(false)
+            sender = null
+            staleClient = client.also { client = null }
+            staleAudio = audioSink.also { audioSink = null }
+            staleTts = ttsSink.also { ttsSink = null }
+            staleWorker = worker.also { worker = null }
+            touchPressed = false
+            gestureMoves = 0
+            slot1Down = false
+            multiActive = false
+            multiMoves = 0
+            logSink = null
+            hasVideo = false
+            lastSourceFrameAt = 0L
+            stallSince = 0L
+            synchronized(gopLock) {
+                gop.clear()
+                gopBytes = 0
+            }
+            resetSessionState()
+        }
+        // 以下都是可能阻塞 / 碰外部对象的动作，一律放在锁外。
         MediaSessionsState.removeListener(mediaPlaybackListener)
-        sender = null
-        client?.stop()
-        client = null
-        audioSink?.stop()
-        audioSink = null
-        ttsSink?.stop()
-        ttsSink = null
-        touchPressed = false
-        gestureMoves = 0
-        slot1Down = false
-        multiActive = false
-        multiMoves = 0
-        worker?.let { w ->
+        staleClient?.stop()
+        staleAudio?.stop()
+        staleTts?.stop()
+        staleWorker?.let { w ->
             w.interrupt()
             // 有限等待，避免旧 worker 在新一代起来后仍碰全局状态；超时即放弃，
             // 代次守卫保证它随后自行退出。上限 300ms，防止在主线程无限阻塞。
             runCatching { w.join(300) }
         }
-        worker = null
-        logSink = null
-        hasVideo = false
-        lastSourceFrameAt = 0L
-        stallSince = 0L
-        synchronized(gopLock) {
-            gop.clear()
-            gopBytes = 0
-        }
-        resetSessionState()
     }
 
     /**
@@ -833,6 +1014,32 @@ object CarLifeHijack {
 
     private fun workerLoop() {
         val myGen = generation.get()
+        // 0.1.2 复审修：workerLoop 里任何一步抛 Throwable（SocketException、ROM 抛的
+        // RuntimeException、OOM 后的 Error）都会让线程直接死掉，但 running 仍是 true、
+        // portUp 可能停在 true。后果是 prewarm() 永久 CAS 失败（假活）、首页状态行一直
+        // 显示「已在运行」、两个前台补拉入口被 portUp 挡住——永久黑屏且无日志。
+        // 这里统一兜底：异常记日志，finally 复位本代状态，让 prewarm 可以重新启动。
+        try {
+            workerLoopBody(myGen)
+        } catch (t: Throwable) {
+            val line =
+                "CARLIFE: 守候线程异常退出（${t.javaClass.simpleName}: ${t.message}），" +
+                    "已复位状态；点首页状态行可重启守候"
+            android.util.Log.e("CarLifeHijack", line, t)
+            logSink?.invoke(line)
+        } finally {
+            portUp.set(false)
+            synchronized(lifecycleLock) {
+                // 只作废自己这一代：stop→prewarm 之后 running=true 属于新一代，不能清。
+                if (generation.get() == myGen && worker === Thread.currentThread()) {
+                    running.set(false)
+                    worker = null
+                }
+            }
+        }
+    }
+
+    private fun workerLoopBody(myGen: Int) {
         var announcedWait = false
         while (alive(myGen)) {
             // 0.1.1：7240 不通时自动拉起引擎（带退避 / 次数上限 / 收手）。
@@ -841,6 +1048,7 @@ object CarLifeHijack {
             // 且 0.1.0 因引擎没起来黑屏，因此这里加回，并用开关保留「纯守候」对照路径。
             // 拉起成功 ≠ 有画面：判据始终只有 7240 是否监听 + 是否收到真实帧。
             if (!portListening(CarLifeProtocol.PORT_CMD)) {
+                portUp.set(false)
                 hasVideo = false
                 if (!announcedWait) {
                     announcedWait = true
@@ -856,10 +1064,10 @@ object CarLifeHijack {
                 continue
             }
             announcedWait = false
-            // 端口已监听：本轮拉起预算清零，但本代累计不清零（防掉线重连无限拉起）。
-            launchAttempts = 0
-            lastLaunchAtMs = 0L
-            launchGaveUp = false
+            portUp.set(true)
+            // 端口已监听：本轮预算清零，本代累计保留（防掉线重连无限拉起）；
+            // 收手日志的去重也保留，端口抖动不会每轮刷同一句。
+            launchBudget.onPortUp()
             val sink = CarLifeAudioSink(logSink ?: {})
             audioSink = sink
             // 导航播报走 TTS 通道（9241）：独立 sink、不参与暂停丢弃（见字段注释）
@@ -871,28 +1079,37 @@ object CarLifeHijack {
             // 时**不能**当作「暂停」来截断——那会误丢引擎仍在推的 PCM，导致本地模拟无声。
             // 读不到状态 = 不确定，宁可不截断（放行），交由引擎侧 STOP/DATA 自行决定。
             sink.setPlaybackPaused(MediaSessionsState.nowPlaying?.playing == false)
+            // 0.1.2 跨会话护栏：旧 hu 的读线程在 closeAll() 之后仍可能投递一帧/一次门控
+            // 回调（closeAll 只关 socket、不 join 读线程）。每建一条新会话换一个号，
+            // 旧回调一律在派发前丢弃，避免污染 hasVideo / spsPps / engineAudioStopAt。
+            val myEpoch = frameEpoch.incrementAndGet()
+            fun currentSession(): Boolean = frameEpoch.get() == myEpoch
             val hu = CarLifeHuClient(
                 host = "127.0.0.1",
                 log = { line -> logSink?.invoke(line) },
-                onVideoFrame = { data, key, ts -> onFrame(data, key, ts) },
+                onVideoFrame = { data, key, ts ->
+                    if (currentSession()) onFrame(data, key, ts)
+                },
                 onVideoParams = { w, h, f -> logSink?.invoke("CARLIFE: 手机编码参数 ${w}x$h@$f") },
                 // SPS 是码流的真相：确认后立刻告诉上层（界面显示、落盘快照都跟着它）。
-                onStreamSize = { w, h -> onActualStreamSize?.invoke(w, h) },
-                onAudioFormat = { rate, channels -> sink.configure(rate, channels) },
-                onAudioPcm = { pcm, size -> routeAudio(sink, pcm, size) },
+                onStreamSize = { w, h -> if (currentSession()) onActualStreamSize?.invoke(w, h) },
+                onAudioFormat = { rate, channels -> if (currentSession()) sink.configure(rate, channels) },
+                onAudioPcm = { pcm, size -> if (currentSession()) routeAudio(sink, pcm, size) },
                 // 导航播报：TTS 通道独立格式、独立 sink，喂给同一个音频发送端
-                onTtsFormat = { rate, channels -> naviSink.configure(rate, channels) },
+                onTtsFormat = { rate, channels -> if (currentSession()) naviSink.configure(rate, channels) },
                 onTtsPcm = { pcm, size ->
-                    // 只记时间戳：语音会话期间它就是「助手正在对用户说话」的证据
-                    onSpeechAudio?.invoke()
-                    routeAudio(naviSink, pcm, size)
+                    if (currentSession()) {
+                        // 只记时间戳：语音会话期间它就是「助手正在对用户说话」的证据
+                        onSpeechAudio?.invoke()
+                        routeAudio(naviSink, pcm, size)
+                    }
                 },
-                onAudioGate = { active -> onEngineAudioGate(active) },
-                onVoiceSession = { active -> onVoiceSession?.invoke(active) },
+                onAudioGate = { active -> if (currentSession()) onEngineAudioGate(active) },
+                onVoiceSession = { active -> if (currentSession()) onVoiceSession?.invoke(active) },
                 // 音频沉默看门狗判据：音乐会话确实在播 = 此刻「应该」有声，
                 // 9240 却连续零 PCM 才是异常。读不到会话（null）时按「不确定」放行不重连。
                 audioExpected = { MediaSessionsState.nowPlaying?.playing == true },
-                onMediaInfo = { info -> onMediaInfo(info) },
+                onMediaInfo = { info -> if (currentSession()) onMediaInfo(info) },
                 requestedFps = requestedFps,
                 initialConnectType = connectType,
                 probeIds = probeIds,
@@ -900,12 +1117,14 @@ object CarLifeHijack {
                 orderedInit = orderedInit,
                 settleReinit = settleReinit,
                 onProbeResult = { line ->
-                    logSink?.invoke("CARLIFE: [探测] $line")
-                    appContext
-                        ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        ?.edit()
-                        ?.putString(KEY_CONNECT_TYPE_PROBE_RESULT, line)
-                        ?.apply()
+                    if (currentSession()) {
+                        logSink?.invoke("CARLIFE: [探测] $line")
+                        appContext
+                            ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                            ?.edit()
+                            ?.putString(KEY_CONNECT_TYPE_PROBE_RESULT, line)
+                            ?.apply()
+                    }
                 },
                 // 首轮申请值 = **上次车机画布**（无缓存则引擎默认 1280×720）。
                 // 引擎只在建编码器之前认这个值，早报才能让它按车机画布编码；等 AirPlay
@@ -943,6 +1162,8 @@ object CarLifeHijack {
                 if (!sleep(500)) break
             }
             if (client === hu) client = null
+            frameEpoch.incrementAndGet() // 本会话结束：旧读线程的在途回调不再派发
+            portUp.set(false)
             sink.stop()
             if (audioSink === sink) audioSink = null
             naviSink.stop()
@@ -954,52 +1175,77 @@ object CarLifeHijack {
     }
 
     /**
-     * 7240 不通时按退避拉起引擎。
+     * 7240 不通时按 [LaunchBudget] 的退避预算拉起引擎。
      *
-     * 三条护栏（缺一不可）：
-     * 1. `alive(myGen)` —— stop() 之后旧 worker 一律不再拉起；
-     * 2. 单轮最大 [CarLifeLauncher.MAX_ATTEMPTS] 次、单代最大 [MAX_LAUNCH_TOTAL] 次，
-     *    超出只打印一次「收手」，继续等端口但不再 startActivity；
-     * 3. 每次拉起都经 [CarLifeLauncher.launch] 逐候选 try/catch，任一成功即停。
+     * 四条护栏（缺一不可）：
+     * 1. `alive(myGen)` —— stop() 之后旧 worker 一律不再拉起；真正 startActivity 前
+     *    再查一次，覆盖「检查通过后 stop() 恰好发生」的交错窗口；
+     * 2. **界面必须在前台**（0.1.2 补根因）：Android 12+ 会静默拦截后台 startActivity，
+     *    0.1.1 在后台照发不误，既拿不到画面又吃光预算，还会造成「拉起 Car+ → 本 App
+     *    退后台 → 再拉起」的循环。这里直接不发起；用户点「连接车机」/「立即拉起引擎」
+     *    走 [launchOnceFromForeground] / [launchManuallyFromUi] 两个明确的前台入口。
+     * 3. 单轮 / 单代上限与退避全在 [LaunchBudget.decide]，收手后只继续等端口，
+     *    且同一原因只打一次日志（端口抖动不刷屏）；
+     * 4. 每次拉起都经 [CarLifeLauncher.launch] 逐候选 try/catch，任一成功即停；
+     *    返回 null 表示一次都没发出，退还本代额度。
      *
-     * 不做「拉起成功就认为引擎就绪」的判断：Android 12+ 后台 Activity 启动会被静默
-     * 拦截（startActivity 正常返回），唯一可信判据仍是 7240 是否监听。
+     * 不做「拉起成功就认为引擎就绪」的判断：唯一可信判据仍是 7240 是否监听。
      */
     private fun maybeAutoLaunch(myGen: Int) {
         if (!alive(myGen)) return
         val ctx = appContext ?: return
         if (!isAutoLaunchEnabled(ctx)) return
-        if (launchAttemptsTotal >= MAX_LAUNCH_TOTAL) {
-            if (!launchGaveUp) {
-                launchGaveUp = true
-                logSink?.invoke(
-                    "CARLIFE_LAUNCH: 本代累计拉起 $launchAttemptsTotal 次仍无稳定引擎，收手。" +
-                        "请手动打开 Car+ / 车联并进入「无线连接」",
-                )
-            }
+        if (!AppUiPresence.isVisible) {
+            logBackgroundSkipOnce()
             return
         }
-        val delay = CarLifeLauncher.delayBeforeAttempt(launchAttempts)
-        if (delay < 0L) {
-            if (!launchGaveUp) {
-                launchGaveUp = true
-                logSink?.invoke(
-                    "CARLIFE_LAUNCH: 连续 ${CarLifeLauncher.MAX_ATTEMPTS} 次拉起后 7240 仍未监听，收手。" +
-                        "请手动打开 Car+ / 车联并进入「无线连接」（可在设置里关掉自动拉起做对照）",
-                )
+        when (val decision = launchBudget.decide(SystemClock.elapsedRealtime())) {
+            is LaunchBudget.Decision.Wait -> Unit
+            is LaunchBudget.Decision.GiveUp -> {
+                if (decision.announce) {
+                    logSink?.invoke(
+                        "CARLIFE_LAUNCH: ${decision.reason}。" +
+                            "请手动打开 Car+ / 车联并进入「无线连接」，或回到本 App 前台重新触发",
+                    )
+                }
             }
-            return
+            is LaunchBudget.Decision.Launch -> {
+                // decide() 已消耗额度，这里**必须真的发起**，不再做二次 alive 提前 return：
+                // 0.1.2 复审指出那样会留下「已计数但未发起」的额度（日志还写了第 N 次）。
+                // 循环顶部与 maybeAutoLaunch 开头都有 alive 检查；stop() 恰好落在下面这个
+                // 同步 startActivity 之间的窗口极小，且最多多发起一次（有日志自证）。
+                val sink = logSink ?: {}
+                sink(
+                    "CARLIFE_LAUNCH: 第 ${decision.round}/${CarLifeLauncher.MAX_ATTEMPTS} 次拉起" +
+                        "（本代累计 ${decision.total}/${LaunchBudget.DEFAULT_MAX_PER_GENERATION}）",
+                )
+                val launched = CarLifeLauncher.launch(ctx, log = sink)
+                if (launched == null) {
+                    // 一个候选都没查到 / 全部抛异常 = 这次其实没有发出任何 startActivity。
+                    // 退还本代额度，别让「什么都没做」把 10 次预算吃光并留下误导性计数。
+                    launchBudget.refundLastAttempt()
+                    sink(
+                        "CARLIFE_LAUNCH: 本次未真正发起拉起，已退还本代额度" +
+                            "（${launchBudget.snapshot()}；单轮退避保留，避免空转重试）",
+                    )
+                }
+            }
         }
+    }
+
+    /** 后台跳过拉起时每分钟最多打一条，避免 1.5s 一轮的守候把日志刷爆。 */
+    private fun logBackgroundSkipOnce() {
         val now = SystemClock.elapsedRealtime()
-        if (launchAttempts > 0 && now - lastLaunchAtMs < delay) return
-        lastLaunchAtMs = now
-        launchAttempts++
-        launchAttemptsTotal++
+        if (lastBackgroundSkipLogAtMs != 0L &&
+            now - lastBackgroundSkipLogAtMs < BACKGROUND_SKIP_LOG_INTERVAL_MS
+        ) {
+            return
+        }
+        lastBackgroundSkipLogAtMs = now
         logSink?.invoke(
-            "CARLIFE_LAUNCH: 第 $launchAttempts/${CarLifeLauncher.MAX_ATTEMPTS} 次拉起" +
-                "（本代累计 $launchAttemptsTotal/$MAX_LAUNCH_TOTAL）",
+            "CARLIFE_LAUNCH: 界面不在前台，跳过本轮自动拉起（Android 12+ 会静默拦截后台" +
+                " startActivity；把 App 切回前台，或点「连接车机」/「立即拉起引擎」）",
         )
-        CarLifeLauncher.launch(ctx, log = logSink ?: {})
     }
 
     /**

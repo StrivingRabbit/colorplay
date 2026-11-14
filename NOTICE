@@ -87,8 +87,8 @@ does not apply to them.
 --------------------------------------------------------------------------------
 4. Build-time only (NOT distributed in the APK)
 --------------------------------------------------------------------------------
-  Gradle 8.10.2 / Gradle Wrapper        Apache License 2.0
-  Android Gradle Plugin 8.5.x          Apache License 2.0
+  Gradle 8.13 / Gradle Wrapper          Apache License 2.0
+  Android Gradle Plugin 8.7.3          Apache License 2.0
   JUnit 4.13.2 (unit tests only)       Eclipse Public License 1.0
 
   These artifacts are used to build or test the project and are not part of the

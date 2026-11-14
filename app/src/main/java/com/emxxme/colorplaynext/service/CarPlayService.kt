@@ -87,22 +87,32 @@ class CarPlayService : Service() {
      */
     private fun acquireLocks() {
         if (wakeLock?.isHeld == true && wifiLock?.isHeld == true) return
+        // 0.1.2 复审修：旧实现用「&&」判断，只要其中一个锁还持有就**两个都重建**，
+        // 已持有的那个既不 release 也不复用（非计数锁重复 acquire 不叠加引用，旧对象
+        // 却一直泄漏）。START_STICKY 每次 onStartCommand 都会走到这里，多次重启后
+        // 会累积一堆未释放的 WakeLock/WifiLock。改为分别判断、分别重建。
         val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-        wakeLock =
-            power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "CarPlaySender:session").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
-        wifiLock =
-            wifi
-                .createWifiLock(
-                    android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
-                    "CarPlaySender:wifi",
-                ).apply {
+        if (wakeLock?.isHeld != true) {
+            runCatching { wakeLock?.release() }
+            wakeLock =
+                power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "CarPlaySender:session").apply {
                     setReferenceCounted(false)
                     acquire()
                 }
+        }
+        if (wifiLock?.isHeld != true) {
+            runCatching { wifiLock?.release() }
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            wifiLock =
+                wifi
+                    .createWifiLock(
+                        android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                        "CarPlaySender:wifi",
+                    ).apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+        }
     }
 
     private fun releaseLocks() {
@@ -214,9 +224,17 @@ class CarPlayService : Service() {
         releaseLocks()
         // Android 14+：MediaProjection 与前台的 mediaProjection 类型绑定——
         // 保活服务停止（如用户点「断开连接」）时系统会连带停止投影。
+        // 0.1.2 复审修：这两个是 companion 里的**静态**引用，旧实现只打日志不清空；
+        // START_STICKY 重启的新服务实例在 onStartCommand 里看到非空 mediaProjection
+        // 会直接 upgradeToProjection()，拿一个已被系统回收的令牌继续用（Android 14
+        // 上抛 SecurityException）。这里主动 stop 并清空，下一轮重新走授权流程。
+        val hadProjection = mediaProjection != null
+        runCatching { mediaProjection?.stop() }
+        mediaProjection = null
+        pendingProjectionResult = null
         fileLog(
             "SVC: onDestroy（保活服务停止）mediaProjection=" +
-                (if (mediaProjection != null) "仍在（即将被系统回收）" else "null"),
+                (if (hadProjection) "已主动 stop 并清空（避免跨实例残留）" else "null"),
         )
         super.onDestroy()
     }

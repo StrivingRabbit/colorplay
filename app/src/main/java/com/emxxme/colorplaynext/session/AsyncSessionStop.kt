@@ -28,6 +28,19 @@ class AsyncSessionStop(
     private var coalesced = 0
     private var lastFinishedAt = 0L
 
+    /**
+     * 0.1.2 复审修：每轮收尾一个单调令牌。旧实现 `finish(why)` 无条件清状态，
+     * 若上一轮卡住超过 30s 被强制接手，它的滞后 finally 会把**新一轮**的
+     * `stoppingSince` 清成 0，于是第三个请求又能并发拆解（类注释声称的「唯一执行者」
+     * 就失效了）。`why` 不能当令牌——四路收尾用的都是同一个「用户断开」。
+     */
+    private var tokenSeq = 0L
+    private var activeToken = 0L
+
+    /** 本轮收尾的令牌；空闲时返回 0。request() 成功后立即读取。 */
+    val currentToken: Long
+        get() = synchronized(lock) { if (stoppingSince == 0L) 0L else activeToken }
+
     val isStopping: Boolean get() = synchronized(lock) { stoppingSince != 0L }
 
     /** 正在收尾的那一次是由谁发起的。 */
@@ -57,11 +70,13 @@ class AsyncSessionStop(
                         staleReason = pendingReason
                         stoppingSince = now()
                         pendingReason = why
+                        activeToken = ++tokenSeq
                         true
                     }
                 } else {
                     stoppingSince = now()
                     pendingReason = why
+                    activeToken = ++tokenSeq
                     true
                 }
             }
@@ -79,15 +94,35 @@ class AsyncSessionStop(
         return granted
     }
 
-    /** 收尾完成（**必须在 finally 里调**，否则后面的请求全被并掉）。 */
-    fun finish(why: String) {
-        synchronized(lock) {
-            stoppingSince = 0L
-            pendingReason = null
-            lastFinishedAt = now()
-            (lock as Object).notifyAll()
-        }
-        log("STOP: 收尾完成（$why）")
+    /**
+     * 收尾完成（**必须在 finally 里调**，否则后面的请求全被并掉）。
+     *
+     * @param token [request] 成功后立刻从 [currentToken] 取到的令牌；传 0 = 不校验
+     *   （兼容旧调用与单测）。传了过期令牌时只记日志、不动状态——那一轮已经被接手。
+     */
+    fun finish(
+        why: String,
+        token: Long = 0L,
+    ) {
+        val cleared =
+            synchronized(lock) {
+                if (token != 0L && token != activeToken) {
+                    false
+                } else {
+                    stoppingSince = 0L
+                    pendingReason = null
+                    lastFinishedAt = now()
+                    (lock as Object).notifyAll()
+                    true
+                }
+            }
+        log(
+            if (cleared) {
+                "STOP: 收尾完成（$why）"
+            } else {
+                "STOP: 忽略滞后收尾完成（$why，令牌已过期）——不清理新一轮状态"
+            },
+        )
     }
 
     /** 等收尾结束。true = 空闲（可以安全开始新一轮）。 */

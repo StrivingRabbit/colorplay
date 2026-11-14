@@ -2058,10 +2058,12 @@ object SessionController {
             appendLog("STOP: 另一次收尾正在进行（${sessionStop.reason ?: "?"}）——本次不再重复拆解")
             return
         }
+        // 0.1.2：带上本轮令牌，防止被强制接手后旧 finally 清掉新一轮的收尾状态。
+        val stopToken = sessionStop.currentToken
         try {
             disconnectNow(context)
         } finally {
-            sessionStop.finish("用户断开")
+            sessionStop.finish("用户断开", stopToken)
         }
     }
 

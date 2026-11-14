@@ -11,8 +11,10 @@
 #   ./scripts/check-no-vendor-artifacts.sh        # 检查已跟踪文件
 #   ./scripts/check-no-vendor-artifacts.sh -v     # 同时列出被检查的文件数
 #
+# 注意：git ls-files / git grep 只看**已跟踪**文件。新增文件必须先 `git add`
+#   （哪怕只是 intent-to-add）才会被扫到，否则本次检查会漏掉它。
 # 退出码：0 = 干净，1 = 命中禁止项（附清单）。
-# 可加进 pre-commit 钩子的第一步。
+# 本仓库不含 pre-commit 钩子：提交 / 发布前手动执行，或自行接进本机 git 钩子。
 
 set -u
 verbose=0
@@ -52,10 +54,20 @@ bad_tools=$(printf '%s\n' "$tracked" | grep -E '^(\.tools|carlife-ref|reference)
 [ -n "$bad_tools" ] && report "逆向工具或参考实现目录被跟踪" $bad_tools
 
 # 4) 疑似真实凭据：psk=<非打码值>、真实车机热点名/MAC 白名单之外的内容
-#    日志与代码里打码形式为 psk=*** / psk=(空) / psk 明文（文档描述）三种，只拦第一种之外的可疑赋值。
+#    0.1.2 复审修：旧实现只扫 app/src + README.md + docs，漏掉 *.kts、
+#    gradle.properties、NOTICE、DISCLAIMER.md、keystore.properties.example、
+#    scripts/、app/src/main/assets/ 等。改为全仓库已跟踪文件。
 bad_psk=$(git grep -nE 'psk=[0-9A-Fa-f]{8,}|passphrase *= *"[0-9A-Za-z]{8,}"' -- \
-    'app/src' 'README.md' 'docs' 2>/dev/null || true)
+    . 2>/dev/null || true)
 [ -n "$bad_psk" ] && report "疑似真实热点密码入源码/文档" $bad_psk
+
+# 5) 未跟踪文件提醒：新写的 .kt / .md 若没 git add，上面的检查一条都扫不到。
+untracked=$(git ls-files --others --exclude-standard)
+if [ -n "$untracked" ]; then
+    echo "! 有未跟踪文件，本次检查未覆盖（提交前请 git add 后重跑）：" >&2
+    printf '    %s\n' "$untracked" >&2
+    [ "$verbose" = "1" ] && echo "未跟踪文件 $(printf '%s\n' "$untracked" | wc -l) 个" >&2
+fi
 
 if [ "$fail" = "0" ]; then
     echo "✓ 合规守卫通过：无二进制产物、无签名材料、无逆向目录、无明文凭据"

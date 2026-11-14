@@ -43,10 +43,11 @@ import com.emxxme.colorplaynext.carlife.CarLifeHijack
 import com.emxxme.colorplaynext.input.CarInputClient
 import com.emxxme.colorplaynext.input.TouchRouter
 import com.emxxme.colorplaynext.launcher.VirtualLauncher
-import com.emxxme.colorplaynext.util.CarLifeLauncher
 import com.emxxme.colorplaynext.launcher.settings.AppOrientationCompat
 import com.emxxme.colorplaynext.launcher.settings.AutoConnectPrefs
 import com.emxxme.colorplaynext.launcher.settings.DisplayPrefs
+import com.emxxme.colorplaynext.util.CarLifeLauncher
+import com.emxxme.colorplaynext.util.LaunchBudget
 import com.emxxme.colorplaynext.legal.DisclaimerDialog
 import com.emxxme.colorplaynext.legal.DisclaimerPrefs
 import com.emxxme.colorplaynext.legal.needsDisclaimerAtLaunch
@@ -718,16 +719,10 @@ class MainActivity : AppCompatActivity() {
             ) {
                 permissionLauncher.launch("android.permission.POST_NOTIFICATIONS")
             }
-            // 0.1.1：连接启动这一刻 App 必在前台，且 CarPlayService 马上进前台服务态
-            // （进程不会因 Car+ 切到前台而被冻掉）——这是最可靠的补拉时机。
-            // 只在引擎尚未接管时补一次，避免把已经在投屏的 Car+ 反复弹到前台。
-            if (CarLifeHijack.isEnabled(this) &&
-                CarLifeHijack.isAutoLaunchEnabled(this) &&
-                !CarLifeHijack.isActive
-            ) {
-                log("CARLIFE_LAUNCH: 连接启动时引擎尚未接管，前台补一次拉起")
-                CarLifeLauncher.launch(this) { line -> log(line) }
-            }
+            // 0.1.1 引入前台补拉；0.1.2 收敛到 CarLifeHijack.launchOnceFromForeground()：
+            // 条件（守候在跑 / 两个开关都开 / 引擎未接管 / 7240 不通）与预算复位统一在
+            // 一处判断，避免 UI 与守候线程各写一套、日后漂移。
+            CarLifeHijack.launchOnceFromForeground(this)
             SessionController.startConnection(this)
         }
     }
@@ -736,6 +731,24 @@ class MainActivity : AppCompatActivity() {
     private val notificationPermissionAsked =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
+
+    /**
+     * 是否经历过一次「退到后台 → 回到前台」（0.1.2）。
+     * onResume 命中即消费：只有真正从别处（通常是刚被拉起的 Car+）切回来才算新的
+     * 用户意图，首次启动不触发；短暂停由「延迟 1.5 秒判定 + CarLifeHijack 的 10 秒节流」
+     * 兜底，权限弹窗这种秒级 onPause/onResume 不会被当成一次新的后台往返。
+     */
+    private var wasInBackground = false
+
+    /**
+     * 0.1.2 复审修：不在 onPause 里立刻置位。系统权限弹窗、通知栏下拉、分享面板都会让
+     * 本 Activity 秒级 onPause→onResume，旧实现把它们全当成「从别的 App 回来」，
+     * 白白吃掉一次前台预算复位（并有 10 秒节流导致真正的回前台被漏掉）。
+     */
+    private val markBackgroundRunnable =
+        Runnable {
+            if (!AppUiPresence.isVisible) wasInBackground = true
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1314,8 +1327,9 @@ class MainActivity : AppCompatActivity() {
         CarInputClient.logSink = { line -> log(line) }
 
         // 启动即开始守候 CarLife 端口 —— 车机画面的唯一来源（隐形屏已按用户要求移除）。
-        // 0.1.1：守候线程在 7240 不通时会自动拉起本机引擎（设置里可关），首轮拉起
-        // 特意放在 App 前台路径上，避开 Android 12+ 对后台 startActivity 的静默拦截。
+        // 0.1.2 修正 0.1.1 的旧注释：拉起是在守候**后台线程**里发起的，这里只是
+        // postDelayed 800ms 让 Activity 先 resume（BAL 限制看的是应用可见性，不是线程）。
+        // 守候线程只在界面前台时发起拉起；点「连接车机」另有一次明确的前台补拉。
         if (CarLifeHijack.isEnabled(this)) {
             mainHandler.postDelayed(
                 {
@@ -1386,7 +1400,11 @@ class MainActivity : AppCompatActivity() {
                 CarLifeHijack.isAttached -> "已接管 CarLife+，但暂无视频流送达车机"
                 CarLifeHijack.sourceActive -> "已劫持 CarLife+ 画面 —— 点「启动连接」推到车机"
                 CarLifeHijack.isActive -> "已连上 CarLife+，等待它开始推流"
-                else -> "等待你手动打开 CarLife+ 并点「无线连接」—— 点此重启守候"
+                // 0.1.2：旧文案「等待你手动打开 CarLife+」在自动拉起已开启时是假的，
+                // 而且把「拉起进行中 / 已收手 / 开关已关」三种状态全糊成一句。
+                else ->
+                    "等待本机引擎监听 7240（" + CarLifeHijack.launchStatusLine(this) +
+                        "）—— 点此重启守候"
             }
         if (carLifeStatus.text != text) carLifeStatus.text = text
     }
@@ -1658,6 +1676,14 @@ class MainActivity : AppCompatActivity() {
         val hijackNote = findViewById<TextView>(R.id.carLifeHijackNote)
         hijackSwitch.isChecked = CarLifeHijack.isEnabled(ctx)
 
+        // 0.1.1 自动拉起开关 + 手动立即拉起（手动入口保证在 App 前台发起，不受后台启动限制）。
+        // 两个开关有依赖关系：总开关关掉时守候线程根本不启动，自动拉起显示「开」是假状态，
+        // 0.1.2 起两张说明卡联动刷新（局部函数必须定义在两个 listener 之前才能互相调用）。
+        val autoLaunchSwitch = findViewById<SwitchCompat>(R.id.switchAutoLaunchEngine)
+        val autoLaunchNote = findViewById<TextView>(R.id.autoLaunchNote)
+        val btnLaunchEngineNow = findViewById<TextView>(R.id.btnLaunchEngineNow)
+        autoLaunchSwitch.isChecked = CarLifeHijack.isAutoLaunchEnabled(ctx)
+
         fun refreshHijackNote() {
             val running = CarLifeHijack.isActive
             hijackNote.text =
@@ -1672,30 +1698,50 @@ class MainActivity : AppCompatActivity() {
                         }
                 }
         }
+
+        fun refreshAutoLaunchNote() {
+            // 0.1.2：退避与上限全部从常量拼出，避免以后改了 ATTEMPT_DELAYS / 上限，
+            // 界面还写着旧的「0/3/6/12/20/30 秒、6 次、10 次」。
+            val delays = CarLifeLauncher.ATTEMPT_DELAYS.joinToString("/") { (it / 1000L).toString() }
+            val rounds = CarLifeLauncher.MAX_ATTEMPTS
+            val cap = LaunchBudget.DEFAULT_MAX_PER_GENERATION
+            autoLaunchNote.text =
+                when {
+                    !hijackSwitch.isChecked ->
+                        "本地 CarLife 劫持已关闭：守候线程不会启动，自动拉起不会执行。"
+                    !autoLaunchSwitch.isChecked ->
+                        "已关闭：守候线程不再自动拉起引擎；请手动打开 Car+ / 车联进入「无线连接」。" +
+                            "下面的「立即拉起引擎」按钮仍可手动发起一次。"
+                    else ->
+                        "7240 不通且界面在前台时按 $delays 秒退避拉起：单轮 $rounds 次、" +
+                            "本代累计 $cap 次后收手；把 App 切回前台会按新意图重置预算。" +
+                            "关掉可手动打开引擎做对照。"
+                }
+        }
         refreshHijackNote()
+        refreshAutoLaunchNote()
+
         hijackSwitch.setOnCheckedChangeListener { _, checked ->
             CarLifeHijack.setEnabled(ctx, checked)
+            if (!checked) {
+                // 0.1.2 复审修：以前关掉总开关只是写 prefs，守候线程仍在跑，
+                // generation 永远不递增，「本代」实际等于「本进程」，预算永远不复位。
+                // 用户明确关掉劫持 = 明确不需要画面，此时 stop 是安全的。
+                CarLifeHijack.stop()
+                log("CARLIFE: 本地劫持已关闭，守候线程与自动拉起一并停止")
+            } else if (!CarLifeHijack.isWatching) {
+                val started = CarLifeHijack.prewarm(applicationContext) { line ->
+                    runOnUiThread { log(line) }
+                }
+                if (!started) log("CARLIFE: 守候启动失败，本轮不会有车机画面（见回滚日志）")
+            }
             refreshHijackNote()
+            refreshAutoLaunchNote()
             snack(
-                if (checked) "本地 CarLife 劫持已开启（下次连接起效）" else "本地 CarLife 劫持已关闭",
+                if (checked) "本地 CarLife 劫持已开启（守候已重新启动）" else "本地 CarLife 劫持已关闭",
             )
         }
 
-        // 0.1.1 自动拉起开关 + 手动立即拉起（手动入口保证在 App 前台发起，不受后台启动限制）。
-        val autoLaunchSwitch = findViewById<SwitchCompat>(R.id.switchAutoLaunchEngine)
-        val autoLaunchNote = findViewById<TextView>(R.id.autoLaunchNote)
-        val btnLaunchEngineNow = findViewById<TextView>(R.id.btnLaunchEngineNow)
-        autoLaunchSwitch.isChecked = CarLifeHijack.isAutoLaunchEnabled(ctx)
-
-        fun refreshAutoLaunchNote() {
-            autoLaunchNote.text =
-                if (autoLaunchSwitch.isChecked) {
-                    "7240 不通时按 0/3/6/12/20/30 秒退避拉起，最多 6 次后收手；关掉可手动打开引擎做对照。"
-                } else {
-                    "已关闭：只守候端口，不启动任何引擎组件。请手动打开 Car+ / 车联进入「无线连接」。"
-                }
-        }
-        refreshAutoLaunchNote()
         autoLaunchSwitch.setOnCheckedChangeListener { _, checked ->
             CarLifeHijack.setAutoLaunchEnabled(ctx, checked)
             refreshAutoLaunchNote()
@@ -1704,10 +1750,22 @@ class MainActivity : AppCompatActivity() {
             snack(if (checked) "自动拉起引擎已开启" else "自动拉起引擎已关闭")
         }
         btnLaunchEngineNow.setOnClickListener {
-            log("CARLIFE_LAUNCH: 用户手动触发立即拉起")
-            val target = CarLifeLauncher.launch(ctx) { line -> log(line) }
+            // 0.1.2：统一走 CarLifeHijack，和「启动连接」共用 5 秒节流与「引擎是否已接管」
+            // 判据；手动入口不受自动拉起开关限制（关掉开关做对照时正需要它）。
+            // snack 按真实结果出，不再出现「点了没反应却提示已发起」。
             snack(
-                if (target != null) "已发起拉起 ${target.label}，等待 7240 监听" else "未找到可拉起的引擎，请看日志",
+                when (CarLifeHijack.launchManuallyFromUi(ctx)) {
+                    CarLifeHijack.ManualLaunchResult.LAUNCHED ->
+                        "已发起拉起，是否生效以 7240 是否监听为准"
+                    CarLifeHijack.ManualLaunchResult.NO_TARGET ->
+                        "未找到可用引擎或全部拉起失败，请看 CARLIFE_LAUNCH 日志"
+                    CarLifeHijack.ManualLaunchResult.THROTTLED ->
+                        "5 秒内已发起过一次拉起，稍后再试"
+                    CarLifeHijack.ManualLaunchResult.ALREADY_UP ->
+                        "引擎已在 7240 监听，无需重复拉起"
+                    CarLifeHijack.ManualLaunchResult.DISABLED ->
+                        "本地 CarLife 劫持已关闭，请先在设置里开启"
+                },
             )
         }
 
@@ -2843,6 +2901,9 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         // 已在运行被拉到前台：也算「界面到位」，同样撤掉被拦提示
         AppUiPresence.markBroughtUp()
+        // 0.1.2 复审修：singleTask 复用 Activity 时可能不走 onCreate/onResume 的
+        // 「从后台回来」判定，这里也按新意图复位一次拉起预算（内部有节流，不会重复生效）。
+        CarLifeHijack.onUiForeground(this)
         runCatching {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                 .cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
@@ -2859,8 +2920,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        mainHandler.removeCallbacks(markBackgroundRunnable)
         // 界面在前台 = 用户正看着：车机远离 30 秒后的收摊要让路（别把正在看的界面掐掉）
         AppUiPresence.markResumed()
+        // 0.1.2：从后台回来时让守候线程重新拿到拉起预算（后台发起的 startActivity
+        // 多半被系统静默拦截，不该把「本代 10 次」白白耗光）。命中即消费，只一次。
+        if (wasInBackground) {
+            wasInBackground = false
+            CarLifeHijack.onUiForeground(this)
+        }
         mainHandler.post(heroTick)
         // 从系统设置/别的界面回来：门禁提示与按钮状态重新对一次（地址可能已补填）
         refreshMacGate()
@@ -3007,6 +3075,8 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         AppUiPresence.markPaused()
+        // 延迟 1.5 秒再判定：秒级的系统弹层不算一次「离开 App 又回来」。
+        mainHandler.postDelayed(markBackgroundRunnable, 1_500L)
         mainHandler.removeCallbacks(heroTick)
     }
 

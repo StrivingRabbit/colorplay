@@ -8,7 +8,8 @@
 > （手机冒充 iPhone），内容层调用手机上的 CarLife 引擎，符合「盒子只有 CarPlay」的约束。
 > 引擎识别日志按 ColorPlay > 荣耀车联 > 通用 CarLife 排序；**劫持本身只认 127.0.0.1 的
 > 7240 端口**，实际接管哪个引擎取决于谁在监听，与包名无关。**实验性质**：0.1.0 已实机
-> 连上 CarPlay 盒子但黑屏；0.1.1 补上引擎自动拉起，画面链路仍待真车回归，详见交付说明。
+> 连上 CarPlay 盒子但黑屏；0.1.1 补上引擎自动拉起；0.1.2 经两轮 review 重写拉起预算
+> 与前台/后台判据。**画面链路始终未真车回归**，详见每版交付说明。
 >
 > **两个包、两个角色**：`com.colorplay.app` = ColorPlay 补丁主控（守护 / 自动拉起），
 > `com.oplus.ocar` = 原厂 Car+，真正的 CarLife 引擎（监听 7240，本包探测与拉起的目标）。
@@ -19,16 +20,16 @@
 | 项 | 值 |
 | --- | --- |
 | 应用名 / 包名 | `ColorPlay Next` / `com.emxxme.colorplaynext` |
-| 版本 | `0.1.1` / versionCode `101`（0.x = 实验阶段；0.1.0 用户已装机，按规范 +1） |
+| 版本 | `0.1.2` / versionCode `102`（0.x = 实验阶段；0.1.1 用户已装机，按规范 +1） |
 | 代码基线 | 上游 CarPToCarL `1.2.38` |
 | 画面 / 音频来源 | 本地劫持 CarLife 引擎（v3 起默认开启、唯一来源），优先 ColorPlay `com.oplus.ocar` |
-| 引擎自动拉起 | 0.1.1 新增：7240 不通时按 0/3/6/12/20/30s 退避拉起 Car+ / 车联，单轮 6 次、单代 10 次后收手；设置里可关；日志前缀 `CARLIFE_LAUNCH:` |
+| 引擎自动拉起 | 0.1.1 新增，0.1.2 重写：7240 不通**且界面在前台**时按 0/3/6/12/20/30s 退避拉起；预算收敛在 `util/LaunchBudget.kt`（单轮 6 次、本代 10 次、前台新意图最多 3 次、未发出则退额度）；点「连接车机」/「立即拉起引擎」有独立前台入口；日志前缀 `CARLIFE_LAUNCH:` |
 | 启动图标 | 0.1.1 起使用 ColorPlay 的 `ic_launcher*`（五档 PNG + adaptive XML） |
 | 引擎识别 | `util/CarLifeEngine.kt` + `CARLIFE_ENGINE: detected=` 日志；四个候选包名（含 `com.baidu.carlife.oppo`）已声明进 `<queries>` |
 | 签名 | 独立证书 `CN=colorPlay-next`（**后续更新不可换证书**），keystore 不入库 |
-| 构建 | JDK 17 + Gradle 8.13 + AGP 8.7.3；本机需给 JVM 传代理参数，见第六节 |
-| 交付 | 仓库外的《ColorPlay Next-0.1.1 版本说明.md》与同名 APK（0.1.0 旧包保留不追溯改名）；**本分支不提供上游 APK 下载** |
-| 验证状态 | 0.1.0 已装机、CarPlay 协议连上盒子但**黑屏**；0.1.1 编译 / 694 单测 / 验签 / badging / 合规通过，**自动拉起后的画面结果未真车回归** |
+| 构建 | JDK 17 + Gradle 8.13 + AGP 8.7.3；本机依赖已缓存时 `--offline` 即可，首次拉依赖才需 JVM 代理参数，见第六节 |
+| 交付 | 仓库外的《ColorPlay Next-0.1.2 版本说明.md》与同名 APK（历史包保留不追溯改名）；**本分支不提供上游 APK 下载** |
+| 验证状态 | 0.1.0 已装机、CarPlay 协议连上盒子但**黑屏**；0.1.1 已装机；0.1.2 编译 / **703 例单测 0 失败** / 验签 / badging / 合规通过，**自动拉起后的画面结果未真车回归** |
 
 > **以下为上游 CarPToCarL 1.2.38 原始文档存档**：其中的版本号、应用名、包名、下载直链、
 > 引擎描述与工具链说明一律指上游，不代表本分支；凡与上方速查表冲突，以速查表为准。
@@ -203,11 +204,15 @@ CarLife+，那就把它的视频/音频流**截下来直通**给车机。两边�
    厂商层返回非 null 时覆盖 `MediaFormat` 宽高。实测请求 1412×654 时 SPS 仍可能回到 1280×720。  
    → 因此 `VideoConfig` 的声明**以车机画布为准**（`liveSize` 实时读 98311），  
    SPS 解析值只作诊断与兜底，绝不反过来改写声明（历史上这么做过，导致真车黑屏）。
-3. **引擎不能由 App 自动拉起。**  
-   自动拉起（`bindService` / `startForegroundService` / `startActivity`）确实能让引擎监听 7240  
+3. **上游 0.2.14 曾移除自动拉起（存档结论，只适用于荣耀 8.8.5 + 本地伪车机场景）。**  
+   上游试过 `bindService` / `startForegroundService` / `startActivity`，确实能让引擎监听 7240  
    并被成功劫持，但**拿不到荣耀的画面源**——引擎只会把「荣耀车联 Powered by MagicOS」欢迎页  
    编码成恒定 ~10KB 的静止帧反复发送，车机表现为「连接成功但长时间没画面」。  
-   → 所以 `0.2.14` 起**移除自动拉起**，改回用户手动打开 CarLife+ 点「无线连接」。
+   → 所以上游 `0.2.14` 起改回用户手动打开 CarLife+ 点「无线连接」。  
+   ⚠️ **本分支（ColorPlay Next）不采用这条结论**：用户实机确认 OPPO Car+ 能被 ColorPlay  
+   跨包自动拉起；0.1.1 起本包已加回自动拉起，0.1.2 重写为「仅界面前台发起 + 预算状态机  
+   + 明确的前台补拉入口」（见 `util/CarLifeLauncher.kt` / `util/LaunchBudget.kt`）。  
+   **该组合能否产出真实画面仍未真车回归**，静止帧风险依旧写在交付说明里。
 
 ---
 
@@ -295,7 +300,7 @@ App 侧不需要再改什么：`carlife_fps` 默认就是 **60**，连接建立 
 
 | 显示                             | 含义           | 该做什么                  |
 | ------------------------------ | ------------ | --------------------- |
-| 等待你手动打开 CarLife+ 并点「无线连接」      | 没检测到 7240 监听 | 去做上面的第 ②③ 步（点这行可重启守候） |
+| 等待本机引擎监听 7240（自动拉起…／已关闭／已接管） | 没检测到 7240 监听 | 看 `CARLIFE_LAUNCH` 日志；把 App 切回前台或点「立即拉起引擎」（点这行可重启守候） |
 | 已劫持 CarLife+ 画面 —— 点「启动连接」推到车机 | 码流已接到，还没推给车机 | 点「启动连接」               |
 | 车机画面来自 CarLife+（直通中）           | 正在推流         | 无需操作                  |
 | CarLife 劫持已在设置里关闭 —— 不会有车机画面   | 开关被关了        | 打开「本地 CarLife 劫持」开关   |
@@ -355,7 +360,10 @@ App 侧不需要再改什么：`carlife_fps` 默认就是 **60**，连接建立 
    「声明跟车机画布一致」，尽量不出现变形；比例差异大的车机（如 21:9）可能仍有黑边或轻微拉伸。  
    → 另外**车联「投屏显示设置 → 分辨率」必须停在「默认」**，手动改档会让虚拟屏尺寸  
    偏离车机画布，直接表现为画面不一致（见第五节「画面拉伸 / 变形 / 比例不一致」）。
-3. **必须手动进 CarLife+**：自动拉起拿不到画面源（见第二节事实 3），这是设计取舍，不是 bug。
+3. **自动拉起只在 App 界面前台时生效**：0.1.2 起守候线程不会在后台发起 `startActivity`  
+   （Android 12+ 会静默拦截，发了也白发）。若连接时 App 在后台，请点「连接车机」或  
+   把 App 切回前台触发；设置里也有「立即拉起引擎」按钮和「自动拉起」开关（可关掉做对照）。  
+   自动拉起后**是否能拿到真实画面源仍未真车回归**（见第二节事实 3 的存档风险）。
 4. **依赖 CarLife+ 版本行为**：逆向结论基于荣耀 8.8.5（versionCode 274），升级后协议可能变化。
 
 ---
@@ -670,17 +678,23 @@ adb shell "run-as com.emxxme.colorplaynext cat files/main_debug.log"
 ## 六、构建（本分支按实际环境重写）
 
 > 上游原文里的 `.tools/` 自包含工具链（JDK 17 + SDK + Gradle 8.10.2 + Windows adb.exe）
-> **没有导入本分支**，照抄那些命令会直接失败。下面是本分支 0.1.0 实际验证过的环境。
+> **没有导入本分支**，照抄那些命令会直接失败。下面是本分支 0.1.2 实际验证过的环境。
+> 注：正文里出现的 `Gradle 8.10.2` 只用于说明「上游工具有什么、本分支没有什么」，
+> 本分支 wrapper 与 NOTICE 均为 **8.13 / AGP 8.7.3**。
 
 - JDK 17（构建时显式 `export JAVA_HOME=...`；仓库不写死本机路径）、Android SDK platform 34、
   AGP 8.7.3 / Kotlin 2.0.21、Gradle **8.13**（`gradle/wrapper/gradle-wrapper.properties`）。
-- 本机访问 `services.gradle.org` 与 Maven 仓库需要给 JVM 传代理参数；端口随环境变化，
-  **不写进仓库**。已缓存的发行版在 `~/.gradle/wrapper/dists/gradle-8.13-bin/`。
+- **依赖已缓存时 `--offline` 即可**（0.1.2 实测：`:app:testDebugUnitTest --offline` 直接成功，
+  不需要代理）；只有首次拉 Gradle 发行版 / Maven 依赖才需要给 JVM 传代理参数，端口随
+  环境变化，**不写进仓库**。已缓存的发行版在 `~/.gradle/wrapper/dists/gradle-8.13-bin/`。
+- 系统默认 JDK 可能是 25（AGP 8.7.3 不兼容），务必显式指定 JDK 17 的 `JAVA_HOME`。
 
 ```bash
 export JAVA_HOME=<JDK 17 路径>
+# 依赖已在本机缓存（日常开发）：
+./gradlew :app:assembleRelease :app:testDebugUnitTest --offline --no-daemon --console=plain
+# 首次构建、需要联网拉依赖时再补代理：
 export GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=<代理端口> -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=<代理端口>"
-./gradlew :app:assembleRelease :app:testDebugUnitTest --no-daemon --console=plain
 ```
 
 wrapper 仍无法下载发行版时，直接用本机缓存的 Gradle 可执行文件：
@@ -807,26 +821,36 @@ app/src/main/aidl/com/emxxme/colorplaynext/input/ICarInput.aidl
 - `video/`：SPS 解析（含宏块对齐与 frame_cropping 的回归用例）
 - `input/` `launcher/` `net/` `ui/` `util/` 等：各自单元逻辑
 
-> 早期版本依赖 **Shizuku**（虚拟屏注入 / 触摸注入），2026-10-24 起已**移除**，  
-> 代码中 `shizuku/` 目录与 `ShizukuGate` 均已删除，残留文字仅为历史注释。
+> 早期版本依赖 **Shizuku**（虚拟屏注入 / 触摸注入），2026-10-24 起**移除运行时依赖**：  
+> `shizuku/` 目录与 `ShizukuGate` 已删除，App 不再请求授权、连接前也没有 Shizuku 硬门禁。  
+> 但源码里仍有沿用旧术语的**注释与状态说明**（`SysShell` 的历史背景、  
+> `AppOrientationCompat` 的失败分类、`VirtualLauncher` 里「依赖已移除」的分支注释），  
+> 以及 DISCLAIMER 的权限说明已同步更正。这些是文字/分支命名，**不是仍在调用 Shizuku API**。
 
 ---
 
-## 八、代码质量（提交前自动拦截）
+## 八、代码质量（本分支实际可执行的检查）
 
-`git commit` 前 pre-commit 钩子自动执行两步，任一失败即阻止提交：
+上游 README 声称的「提交前自动拦截」（pre-commit 钩子跑 Spotless + ktlint + lintDebug）
+**在本分支并不存在**：仓库里没有可提交的 `.git/hooks/pre-commit`，
+`build.gradle.kts` 也没有引入 Spotless / ktlint 插件。不要以为 commit 时会自动格式化或拦截。
 
-1. **格式化**：Spotless + ktlint（规则见 `.editorconfig`）
-2. **Android Lint**：`lintDebug` 全量检查，error 级使提交失败
+本分支实际可跑的三项检查（**提交前手动执行**，或自行把脚本接进本机 git 钩子）：
 
-存量问题记录在 `app/lint-baseline.xml` 中豁免；新代码再引入同类问题仍会被拦截。
+1. `./gradlew :app:lintDebug` —— Android Lint；`app/build.gradle.kts` 中 `abortOnError = true`，
+   error 级使构建失败；存量问题记录在 `app/lint-baseline.xml` 中豁免。
+2. `./gradlew :app:testDebugUnitTest --offline` —— JVM 单测。
+3. `./scripts/check-no-vendor-artifacts.sh -v` —— 合规守卫：检查版本库里是否混入
+   二进制/反编译产物、签名材料、逆向工具目录与疑似真实凭据；`-v` 会打印被检查文件数。
 
 ---
 
 ## 九、签名与发布
 
 - **版本号**：`app/build.gradle.kts` 顶部 `appVersionName` 是唯一来源，`versionCode` 自动推导  
-  （`1.0.3` → `10003`，`1.0.0` → `10000`；旧实验版 `0.2.19` → `219`，升级路径连续）。
+  （`1.0.3` → `10003`，`1.0.0` → `10000`；本分支 `0.1.1` → `101`、`0.1.2` → `102`，
+  升级路径连续。注意 **code 只能递增**：同一 code 重建只能用于「那一版尚未安装」的情形，
+  并用 `AppVersion.BUILD_TAG` 在日志里区分）。
 - **签名**：release 默认退回 debug 签名；正式分发前配置真实签名：
   1. 复制 `keystore.properties.example` → `keystore.properties`（已 gitignore）
   2. `keytool -genkeypair -v -keystore colorplay-next.keystore -alias colorplay-next -keyalg RSA -keysize 4096 -validity 10950`

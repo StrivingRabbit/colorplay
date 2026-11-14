@@ -50,6 +50,26 @@ class AsyncSessionStopTest {
     }
 
     @Test
+    fun staleFinishCannotClearTheNewRound() {
+        assertTrue(stop.request("用户断开"))
+        val oldToken = stop.currentToken
+        assertTrue(oldToken != 0L)
+        clock += 31_000
+        // 上一轮卡住被强制接手：新一轮有独立令牌
+        assertTrue(stop.request("通知栏断开"))
+        val newToken = stop.currentToken
+        assertTrue(newToken != oldToken)
+
+        // 旧轮的滞后 finally：只记日志，绝不能把新一轮的 stoppingSince 清成 0
+        stop.finish("用户断开", oldToken)
+        assertTrue(stop.isStopping)
+        assertTrue(lines.last().contains("忽略滞后"))
+
+        stop.finish("通知栏断开", newToken)
+        assertFalse(stop.isStopping)
+    }
+
+    @Test
     fun awaitIdleReturnsWhenNotStopping() {
         assertTrue(stop.awaitIdle(0))
     }

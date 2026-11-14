@@ -13,7 +13,7 @@ plugins {
  * 0.x 为实验阶段；**1.0.0 起为正式版**（1.0.0 → versionCode 10000，仍大于 0.2.19 的 219）。
  * 发布前只需改这一行。
  */
-val appVersionName = "0.1.1"
+val appVersionName = "0.1.2"
 val appVersionCode =
     appVersionName
         .split(".")
@@ -88,7 +88,7 @@ android {
 
     lint {
         // 新代码引入 lint 问题（error 级）直接使构建失败；存量问题在基线文件中豁免。
-        //  ./gradlew :app:lintDebug          —— 检查（pre-commit 钩子提交前自动执行）
+        //  ./gradlew :app:lintDebug          —— 提交前手动执行（本分支没有 pre-commit 钩子）
         //  ./gradlew :app:updateLintBaseline —— 修复问题后重建基线（有意豁免时）
         abortOnError = true
         baseline = file("lint-baseline.xml")
