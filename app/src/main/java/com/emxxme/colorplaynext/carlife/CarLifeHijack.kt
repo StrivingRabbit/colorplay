@@ -582,7 +582,12 @@ object CarLifeHijack {
      *
      * **这里不主动 startActivity**：界面回到前台后守候线程自己会在下一轮发起；若此处
      * 再补一次就是重复拉起。Car+ 被弹到前台后本 App 的 `isVisible` 变 false，守候线程
-     * 随即停止发起，所以不会形成「切回 App 就被弹走」的循环。10 秒节流再加一层保护。
+     * 随即停止发起。
+     *
+     * 0.1.2 第三轮复审（M2）：「切回 App 就被弹走」只能**低频化，不能靠这一层消除**——
+     * 每次回前台都清 round 会让守候线程立刻再拉一次 Car+。真正的收敛靠
+     * [LaunchBudget.onForegroundIntent] 的 3 次前台额度（用完后连退避也不再清零）、
+     * 这里的 10 秒节流，以及 `portUp` / 引擎接管后的提前返回三者叠加。
      *
      * 条件：守候在跑、两个开关都开、引擎尚未接管、7240 此刻不通。`portUp` 是纯内存
      * 标志，主线程不做 socket 探测。
@@ -610,23 +615,33 @@ object CarLifeHijack {
      * 用户**明确点「连接车机」**时的前台补拉（0.1.2 起唯一主动补拉入口）。
      *
      * 与 [onUiForeground] 分开：点连接是一次明确意图，值得真的发起一次 startActivity；
-     * 同时复位预算，避免连接启动前守候线程已把额度耗光。引擎已接管 / 7240 已监听时不动，
-     * 免得把正在投屏的 Car+ 反复弹到前台。
+     * 引擎已接管 / 7240 已监听时不动，免得把正在投屏的 Car+ 反复弹到前台。
+     *
+     * 0.1.2 第三轮复审（M3）：这里**不调 [LaunchBudget.onForegroundIntent]**。它清空的
+     * round / lastAtMs 会紧接着被 [LaunchBudget.noteExternalLaunch] 覆盖（0→5、0→now），
+     * 只剩「清 total」生效却白白耗掉一次仅 3 次的前台额度；而主动拉起根本不看预算，
+     * 清 total 对本次毫无用处。改为只在**确实发起成功之后**推进守候线程的退避。
      */
     fun launchOnceFromForeground(context: Context) {
         if (!running.get() || !isEnabled(context) || !isAutoLaunchEnabled(context)) return
         if (isActive || portUp.get()) return
         if (!consumeForegroundLaunchSlot()) return
-        val now = SystemClock.elapsedRealtime()
-        lastForegroundResetAtMs = now // 与 onResume 共用 10s 窗口
-        launchBudget.onForegroundIntent()
-        // 本次已自己发起，守候线程别在 1.5s 后又拉一次（0.1.2 复审 M2）。
-        launchBudget.noteExternalLaunch(now)
+        lastForegroundResetAtMs = SystemClock.elapsedRealtime() // 与 onResume 共用 10s 窗口
         logSink?.invoke(
-            "CARLIFE_LAUNCH: 连接启动时引擎尚未接管，前台补一次拉起（预算已复位：" +
+            "CARLIFE_LAUNCH: 连接启动时引擎尚未接管，前台补一次拉起（自动预算不动：" +
                 launchBudget.snapshot() + "）",
         )
-        CarLifeLauncher.launch(context.applicationContext, log = logSink ?: {})
+        val launched = CarLifeLauncher.launch(context.applicationContext, log = logSink ?: {})
+        if (launched != null) {
+            launchBudget.noteExternalLaunch(SystemClock.elapsedRealtime())
+        } else {
+            // 一个候选都没发出：不能像成功那样把守候线程推到 30s 退避（M3）。
+            // 与 maybeAutoLaunch 的「未真正发起」口径保持一致，让 worker 按原节奏重试。
+            logSink?.invoke(
+                "CARLIFE_LAUNCH: 前台补拉未找到可用引擎，未推进退避；" +
+                    "守候线程按原节奏继续重试（" + launchBudget.snapshot() + "）",
+            )
+        }
     }
 
     /**
@@ -635,7 +650,9 @@ object CarLifeHijack {
      * 与自动拉起的区别，写清楚免得日后被「合并」掉：
      * - 用户手动点击本来就该**不受自动拉起开关限制**（关掉开关做对照时，手动拉起正是
      *   需要的操作），所以这里不检查 [isAutoLaunchEnabled]；设置页的说明文案也据此写；
-     * - 不复位、不消耗 [LaunchBudget]（手动动作不该改写自动重试的账）；
+     * - **不改本代累计次数**，但确实拉起成功后会让守候线程退避一轮
+     *   （[LaunchBudget.noteExternalLaunch] 会推进单轮计数与时间戳）——第三轮复审 M3
+     *   修正了旧注释「不改动自动预算」这句过宽的说法；
      * - 仍然检查「劫持总开关 / 引擎已接管 / 7240 已监听」，并与 [launchOnceFromForeground]
      *   共用 5 秒节流，避免连点把 Car+ 弹好几次。
      */
@@ -643,13 +660,19 @@ object CarLifeHijack {
         if (!isEnabled(context)) return ManualLaunchResult.DISABLED
         if (isActive || portUp.get()) return ManualLaunchResult.ALREADY_UP
         if (!consumeForegroundLaunchSlot()) return ManualLaunchResult.THROTTLED
-        launchBudget.noteExternalLaunch(SystemClock.elapsedRealtime())
         logSink?.invoke(
             "CARLIFE_LAUNCH: 用户手动触发立即拉起（不受自动拉起开关限制，" +
-                "不改动自动预算的累计次数）",
+                "不改本代累计次数）",
         )
         val launched = CarLifeLauncher.launch(context.applicationContext, log = logSink ?: {})
-        return if (launched != null) ManualLaunchResult.LAUNCHED else ManualLaunchResult.NO_TARGET
+        return if (launched != null) {
+            // 只在真的发出去之后才推进退避；NO_TARGET 时不能白等 30s（M3）。
+            launchBudget.noteExternalLaunch(SystemClock.elapsedRealtime())
+            ManualLaunchResult.LAUNCHED
+        } else {
+            logSink?.invoke("CARLIFE_LAUNCH: 手动拉起未找到可用引擎，守候线程按原节奏继续重试")
+            ManualLaunchResult.NO_TARGET
+        }
     }
 
     /** 「立即拉起引擎」按钮的真实结果，供 UI 给出不撒谎的提示。 */
@@ -707,6 +730,8 @@ object CarLifeHijack {
      * 包在同一段临界区里，因此即使将来把任一入口搬到后台线程，也不会出现「stop 清理到
      * 一半、prewarm 又把 worker/listener 挂上」的半初始化状态。两次 PackageManager
      * 查询（probeLine / installedTargets）放在锁外，锁内不做 binder / socket / 无限等待。
+     * 初始化失败的 `stop()` 回滚也放在锁外（第三轮复审 M4）：`stop()` 内含
+     * `interrupt + join(300)`，且 worker 的 finally 要抢同一把锁，持锁回滚会白等满超时。
      */
     fun prewarm(
         context: Context,
@@ -718,23 +743,32 @@ object CarLifeHijack {
         log("CARLIFE_ENGINE: " + CarLifeEngine.probeLine(context.applicationContext))
         // 候选查询同样放在锁外：getPackageInfo 是 binder，不能进生命周期锁。
         val launchTargets = CarLifeLauncher.installedTargets(context.applicationContext, log)
-        return synchronized(lifecycleLock) {
-            // 原子抢占：只允许一个起守候线程。抢占后初始化若抛异常必须回滚：running
-            // 留在 true 会让后续 prewarm 一律短路返回 true，而守候线程根本没起来。
-            if (!running.compareAndSet(false, true)) {
-                return@synchronized true
+        // 原子抢占 + 初始化仍在同一临界区（防半初始化）；但**回滚必须在锁外**。
+        var failure: Throwable? = null
+        val alreadyRunning =
+            synchronized(lifecycleLock) {
+                if (!running.compareAndSet(false, true)) {
+                    true
+                } else {
+                    try {
+                        prewarmLocked(context, log, launchTargets)
+                    } catch (t: Throwable) {
+                        // 不能只接 Exception：Resources.NotFoundException / 某些 ROM 的
+                        // Error 同样会把 running 留在 true（永久黑屏且日志无痕）。
+                        failure = t
+                    }
+                    false
+                }
             }
-            try {
-                prewarmLocked(context, log, launchTargets)
-                true
-            } catch (t: Throwable) {
-                // 不能只接 Exception：Resources.NotFoundException / 某些 ROM 的 Error
-                // 同样会把 running 留在 true（永久黑屏且日志无痕）。stop() 可重入同一锁。
-                stop()
-                log("CARLIFE: prewarm 失败，已回滚守候状态：${t.javaClass.simpleName}: ${t.message}")
-                false
-            }
+        if (alreadyRunning) return true
+        failure?.let { t ->
+            // 锁外回滚（M4）：stop() 的 interrupt+join(300) 是慢操作，且 worker 的
+            // finally 需要 lifecycleLock；持锁调用会让 worker 一直卡到 join 超时。
+            stop()
+            log("CARLIFE: prewarm 失败，已回滚守候状态：${t.javaClass.simpleName}: ${t.message}")
+            return false
         }
+        return true
     }
 
     /** [prewarm] 的实际初始化：只在抢占 running=true 后调用，异常由上层统一 stop() 回滚。 */
@@ -809,6 +843,7 @@ object CarLifeHijack {
         portUp.set(false)
         lastForegroundResetAtMs = 0L
         lastForegroundLaunchAtMs = 0L
+        lastBackgroundSkipLogAtMs = 0L // 第三轮复审 L2：后台跳过日志节流也必须按代复位
         val autoLaunch = isAutoLaunchEnabled(appCtx)
         log(
             "CARLIFE_LAUNCH: 自动拉起=" + (if (autoLaunch) "开" else "关（纯守候）") +
@@ -948,6 +983,10 @@ object CarLifeHijack {
      * （作废代次、清空引用、复位字段），锁外才做 `stop()` / `interrupt+join` 这类慢操作。
      * 这样 stop 清理到一半时，另一个线程不可能 CAS 成功后又把 worker / listener 挂上，
      * 留下「running=true 但守候线程没起来」的半初始化状态。
+     *
+     * **调用方不得在持有 [lifecycleLock] 时调用本方法**（第三轮复审 M4）：否则下面
+     * 「锁外」那一段实际上仍被外层锁包住，worker 的 finally 会卡到 join 超时。
+     * [prewarm] 的失败回滚已改为锁外调用。
      */
     fun stop() {
         var staleWorker: Thread? = null
@@ -1178,8 +1217,9 @@ object CarLifeHijack {
      * 7240 不通时按 [LaunchBudget] 的退避预算拉起引擎。
      *
      * 四条护栏（缺一不可）：
-     * 1. `alive(myGen)` —— stop() 之后旧 worker 一律不再拉起；真正 startActivity 前
-     *    再查一次，覆盖「检查通过后 stop() 恰好发生」的交错窗口；
+     * 1. `alive(myGen)` —— stop() 之后旧 worker 一律不再拉起；循环顶部与本方法开头
+     *    各查一次。进入 [LaunchBudget.Decision.Launch] 分支后**不再二次提前 return**：
+     *    `decide()` 已消耗额度，中途丢弃会留下「已计数但未发起」的误导性日志；
      * 2. **界面必须在前台**（0.1.2 补根因）：Android 12+ 会静默拦截后台 startActivity，
      *    0.1.1 在后台照发不误，既拿不到画面又吃光预算，还会造成「拉起 Car+ → 本 App
      *    退后台 → 再拉起」的循环。这里直接不发起；用户点「连接车机」/「立即拉起引擎」

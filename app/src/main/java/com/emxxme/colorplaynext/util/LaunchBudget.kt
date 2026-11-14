@@ -17,8 +17,11 @@ package com.emxxme.colorplaynext.util
  *
  * 新增第 4 条（0.1.2）：[onForegroundIntent] —— 用户把 App 带回前台是一次明确的新意图。
  * Android 12+ 会静默拦截后台 `startActivity`，0.1.1 里这些注定无效的尝试照样吃掉本代
- * 预算，等用户回到前台时已经「收手」，只能重启 App。前台事件清零单轮计数，并把本代
- * 累计最多清零 [MAX_FOREGROUND_RESETS] 次（防护栏被无限绕过）；调用方另有 10 秒节流。
+ * 预算，等用户回到前台时已经「收手」，只能重启 App。前台事件复位单轮计数与本代累计，
+ * **整代最多 [MAX_FOREGROUND_RESETS] 次**（含清零单轮退避）。第三轮复审（M2）发现
+ * 「只限额 total、不限额 round」仍会让每次切回 App 都立刻拉起 Car+ 把用户弹走，
+ * 10 秒节流只能降频不能消除，故额度用完后连 round / lastAtMs 也不再动。
+ * 调用方另有 10 秒节流。
  *
  * 新增第 5 条：[refundLastAttempt] —— `CarLifeLauncher.launch` 返回 null（一个候选都
  * 没查到 / 全部抛异常）时，本轮其实**一次 startActivity 都没发出**。0.1.1 仍会计入
@@ -33,9 +36,11 @@ internal class LaunchBudget(
         const val DEFAULT_MAX_PER_GENERATION = 10
 
         /**
-         * 单代最多允许几次「前台新意图」把本代累计清零。0.1.2 复审：若每次回前台都
-         * 无条件清 total，`maxPerGeneration` 护栏形同虚设——用户来回切 20 次就会发起
-         * 120 次 startActivity。三次足够覆盖「后台拦截 → 回前台重试」的真实场景。
+         * 单代最多允许几次「前台新意图」完整复位预算（清零单轮计数 + 本代累计）。
+         * 0.1.2 复审：若每次回前台都无条件清 total，`maxPerGeneration` 护栏形同虚设
+         * ——用户来回切 20 次就会发起 120 次 startActivity。第三轮复审（M2）：额度
+         * 用完后也不能再清 round / lastAtMs，否则「切回 App → 立刻拉起 Car+ → 被弹走
+         * → 再切回」的低频循环仍在。三次足够覆盖「后台拦截 → 回前台重试」的真实场景。
          */
         const val MAX_FOREGROUND_RESETS = 3
     }
@@ -76,19 +81,22 @@ internal class LaunchBudget(
     }
 
     /**
-     * 界面回到前台（新的用户意图）：单轮退避计数清零，本代累计**最多清零
-     * [MAX_FOREGROUND_RESETS] 次**，之后只放宽单轮、不再放宽本代上限。
-     * 调用方（CarLifeHijack）负责 10 秒节流，这里不重复计时。
+     * 界面回到前台（新的用户意图）：**整代最多 [MAX_FOREGROUND_RESETS] 次**完整复位
+     * （清零单轮计数、退避时间戳、本代累计与收手去重标记）。
+     *
+     * 额度用完后**完全不动预算**（M2）：否则每次切回 App 都能绕过退避立刻拉起 Car+，
+     * 用户被弹到后台后再切回又立刻拉起，形成低频但一直存在的循环；此时守候线程
+     * 仍按原退避节奏重试，用户也可以点「连接车机」/「立即拉起引擎」这两个不受预算
+     * 限制的前台入口。调用方（CarLifeHijack）负责 10 秒节流，这里不重复计时。
      */
     @Synchronized
     fun onForegroundIntent() {
+        if (foregroundResets >= MAX_FOREGROUND_RESETS) return
+        foregroundResets++
         round = 0
         lastAtMs = 0L
+        total = 0
         lastAnnounce = null
-        if (foregroundResets < MAX_FOREGROUND_RESETS) {
-            total = 0
-            foregroundResets++
-        }
     }
 
     /**
@@ -101,9 +109,12 @@ internal class LaunchBudget(
     }
 
     /**
-     * 前台入口（点「连接车机」/「立即拉起引擎」）**已经自行发起过一次**拉起时调用：
+     * 前台入口（点「连接车机」/「立即拉起引擎」）**确实发起成功**后调用：
      * 把单轮推进到最后一档退避，避免守候线程 1.5 秒后又拉一次、把 Car+ 连弹两遍。
      * 只推进不回退（已收手的轮次不会被意外解锁），不动本代累计。
+     *
+     * 第三轮复审（M3）：必须由调用方在 `CarLifeLauncher.launch` 返回非 null **之后**
+     * 调用；返回 null 时不能推进退避，否则「什么都没发出」却让守候线程白等 30 秒。
      */
     @Synchronized
     fun noteExternalLaunch(nowMs: Long) {

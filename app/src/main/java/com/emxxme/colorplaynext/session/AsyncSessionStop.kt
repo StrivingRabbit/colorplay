@@ -98,7 +98,8 @@ class AsyncSessionStop(
      * 收尾完成（**必须在 finally 里调**，否则后面的请求全被并掉）。
      *
      * @param token [request] 成功后立刻从 [currentToken] 取到的令牌；传 0 = 不校验
-     *   （兼容旧调用与单测）。传了过期令牌时只记日志、不动状态——那一轮已经被接手。
+     *   （仅用于单测；生产调用一律带 token）。传了过期令牌时只记日志、不动状态
+     *   ——那一轮已经被接手。
      */
     fun finish(
         why: String,

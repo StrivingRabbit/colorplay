@@ -128,23 +128,51 @@ class LaunchBudgetTest {
         }
         assertTrue(b.decide(t) is LaunchBudget.Decision.GiveUp)
 
-        // 前 3 次前台意图可以清 total；第 4 次起只能清 round，total 继续累加
+        // 前 3 次前台意图完整复位（清 round / lastAtMs / total），每次都是 1/1
         repeat(LaunchBudget.MAX_FOREGROUND_RESETS) {
             b.onForegroundIntent()
             assertLaunch(b.decide(t), 1, 1)
             t += 40_000L
         }
-        b.onForegroundIntent()
-        assertLaunch(b.decide(t), 1, 2)
+
+        // 0.1.2 第三轮复审（M2）：额度用完后**连 round / lastAtMs 也不再清零**。
+        // 否则每次切回 App 都能绕过退避立刻拉起 Car+，用户被弹走后再切回又立刻拉起，
+        // 10 秒节流只能降频不能消除。此时守候线程按原退避节奏继续（round 从 2 接着算）。
+        val before = b.snapshot()
+        repeat(3) { b.onForegroundIntent() }
+        assertEquals("前台额度用完后预算必须完全不变", before, b.snapshot())
+        assertLaunch(b.decide(t), 2, 2)
     }
 
     @Test
     fun resetGenerationClearsEverythingIncludingAnnounce() {
         val b = LaunchBudget()
-        repeat(LaunchBudget.DEFAULT_MAX_PER_GENERATION) { i -> b.decide(i * 40_000L) }
-        assertTrue(b.decide(1_000_000L) is LaunchBudget.Decision.GiveUp)
+        // 用 onPortUp 清 round 保 total，确保两次收手都是同一条 reason（「本代累计」）；
+        // 否则单轮收手会抢先触发，reason 不同，announce 自然为 true，测不出 lastAnnounce。
+        repeat(LaunchBudget.DEFAULT_MAX_PER_GENERATION) { i ->
+            assertTrue(b.decide(i * 40_000L) is LaunchBudget.Decision.Launch)
+            b.onPortUp()
+        }
+        val first = b.decide(1_000_000L) as LaunchBudget.Decision.GiveUp
+        assertTrue(first.reason.contains("本代累计"))
+        assertTrue(first.announce)
+        assertFalse((b.decide(1_000_001L) as LaunchBudget.Decision.GiveUp).announce)
+
         b.resetGeneration()
         assertEquals("本轮=0/6 本代=0/10", b.snapshot())
-        assertLaunch(b.decide(1_000_001L), 1, 1)
+        assertLaunch(b.decide(1_000_002L), 1, 1)
+
+        // 复位后重新打满本代，同原因必须能**再次** announce=true：
+        // 若 resetGeneration 忘了清 lastAnnounce，这里会是 false（旧测试名只验了「能重新 Launch」）。
+        repeat(LaunchBudget.DEFAULT_MAX_PER_GENERATION - 1) { i ->
+            b.onPortUp()
+            assertTrue(b.decide(2_000_000L + i * 40_000L) is LaunchBudget.Decision.Launch)
+        }
+        val afterReset = b.decide(9_000_000L) as LaunchBudget.Decision.GiveUp
+        assertTrue(afterReset.reason.contains("本代累计"))
+        assertTrue(
+            "resetGeneration 必须清掉 lastAnnounce，否则同一原因的收手日志不再打印",
+            afterReset.announce,
+        )
     }
 }

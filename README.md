@@ -31,6 +31,15 @@
 | 交付 | 仓库外的《ColorPlay Next-0.1.2 版本说明.md》与同名 APK（历史包保留不追溯改名）；**本分支不提供上游 APK 下载** |
 | 验证状态 | 0.1.0 已装机、CarPlay 协议连上盒子但**黑屏**；0.1.1 已装机；0.1.2 编译 / **703 例单测 0 失败** / 验签 / badging / 合规通过，**自动拉起后的画面结果未真车回归** |
 
+> ⚠️ **0.1.1 → 0.1.2 升级须知（行为变更，务必先读）**：引擎自动拉起**只在 App 界面前台生效**。
+> Android 12+ 会静默拦截后台 `startActivity`（不抛异常、正常返回，Activity 却永远不出现），
+> 0.1.1 在后台照发既拉不起引擎又吃光重试预算，0.1.2 改为界面可见才发起。
+> **不影响已建立的连接**：7240 已在监听时守候线程照常建会话、转发画面与音频，与前后台无关；
+> 受影响的只是「7240 未监听、要靠拉起引擎才通」这一步——此时需把 App 切回前台，或点
+> 「连接车机」/ 设置页「立即拉起引擎」。原来「App 放后台、从车机侧发起连接」的习惯需调整。
+> 在放开后台启动限制的 ROM / Android 11 及以下，0.1.1 的后台拉起可能曾有效，本版属
+> **能力收窄而非修复**。详见仓库 `DISCLAIMER.md` 的「已知限制」。
+
 > **以下为上游 CarPToCarL 1.2.38 原始文档存档**：其中的版本号、应用名、包名、下载直链、
 > 引擎描述与工具链说明一律指上游，不代表本分支；凡与上方速查表冲突，以速查表为准。
 > 例外：第六节「构建」、第七节目录树、第九节签名文件名已按本分支实际情况重写。
@@ -696,11 +705,16 @@ adb shell "run-as com.emxxme.colorplaynext cat files/main_debug.log"
 - 系统默认 JDK 可能是 25（AGP 8.7.3 不兼容），务必显式指定 JDK 17 的 `JAVA_HOME`。
 
 ```bash
+# ① 首次构建 / 依赖未缓存：先设代理，再联网构建（不要加 --offline）
 export JAVA_HOME=<JDK 17 路径>
-# 依赖已在本机缓存（日常开发）：
-./gradlew :app:assembleRelease :app:testDebugUnitTest --offline --no-daemon --console=plain
-# 首次构建、需要联网拉依赖时再补代理：
 export GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=<代理端口> -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=<代理端口>"
+./gradlew :app:assembleRelease :app:testDebugUnitTest --no-daemon --console=plain
+```
+
+```bash
+# ② 日常开发（依赖已缓存）：无需代理，直接 --offline
+export JAVA_HOME=<JDK 17 路径>
+./gradlew :app:assembleRelease :app:testDebugUnitTest --offline --no-daemon --console=plain
 ```
 
 wrapper 仍无法下载发行版时，直接用本机缓存的 Gradle 可执行文件：
