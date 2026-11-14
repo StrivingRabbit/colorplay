@@ -8,6 +8,7 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import com.emxxme.colorplaynext.util.LogThrottle
+import com.emxxme.colorplaynext.util.TouchDiagnostics
 
 /**
  * 本机 CarLife **车机端（HU）** 客户端。
@@ -491,12 +492,25 @@ class CarLifeHuClient(
         }
         val cmd = sockets[CarLifeProtocol.PORT_CMD]
         if (cmd == null) {
+            TouchDiagnostics.carLifeTouchPortOk = false
             log("CARLIFE: 控制端口未连通，CarLife 可能不在「无线连接」态")
             closeAll()
             return false
         }
         cmdOut = cmd.getOutputStream()
         touchOut = sockets[CarLifeProtocol.PORT_TOUCH]?.getOutputStream()
+        // 0.1.3：9340 是唯一能把车机触点回传给引擎的通道，旧实现只有「连不上」才打日志，
+        // 连上了零自证；而 enqueueTouch 在 touchOut==null 时静默 return，表现恰好是
+        // 「画面会动、有声音、触摸没反应」且日志一片空白。这里成功/失败都留痕。
+        TouchDiagnostics.carLifeTouchPortOk = touchOut != null
+        if (touchOut != null) {
+            log("CARLIFE: ✓ 9340 触控通道已连通（车机触点可回传引擎）")
+        } else {
+            log(
+                "CARLIFE: ⚠ 9340 触控通道未连通——所有车机触摸都会被静默丢弃" +
+                    "（视频/音频通道独立，不受影响）",
+            )
+        }
         running.set(true)
         lastFrameAt = android.os.SystemClock.uptimeMillis()
         // 首轮有序初始化的闸门：每条新会话都要从「98386 还没确认、首条 98311 还没发」开始。
@@ -598,7 +612,12 @@ class CarLifeHuClient(
         y: Int,
         action: Int = -1,
     ) {
-        if (touchOut == null) return
+        if (touchOut == null) {
+            if (touchDropHinted.compareAndSet(false, true)) {
+                log("CARLIFE: ⚠ 9340 未连通，触摸被丢弃（本会话只提示这一次）")
+            }
+            return
+        }
         // 只做安全范围约束，**不按视频分辨率（SPS/协商档位）钳位**：
         // 触摸坐标的域是「车机 display 坐标」，引擎自己乘 getTouchXOffset() 换算到手机屏。
         // 以前按 videoSize 钳位，码流 1280×720 而车机画布 1412×654 时，右侧 132 像素
@@ -685,7 +704,9 @@ class CarLifeHuClient(
             }
         val frame = CarLifeProtocol.packCommand(serviceType, payload)
         sentTouchCount++
-        if (!runCatching { out.write(frame); out.flush() }.isSuccess) {
+        if (runCatching { out.write(frame); out.flush() }.isSuccess) {
+            TouchDiagnostics.touchFramesWritten++
+        } else {
             touchWriteFailures++
             if (touchWriteFailures == 1 || touchWriteFailures % 50 == 0) {
                 log("CARLIFE: 触摸写入失败 ${touchWriteFailures} 次（通道可能已断）")
@@ -700,6 +721,9 @@ class CarLifeHuClient(
 
     @Volatile
     private var touchWriteFailures = 0
+
+    /** 9340 未连通导致丢触摸的一次性提示（避免每个触点刷一行）。 */
+    private val touchDropHinted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     // ---- 握手 ----
 
@@ -1886,6 +1910,8 @@ class CarLifeHuClient(
         sockets.clear()
         cmdOut = null
         touchOut = null
+        TouchDiagnostics.carLifeTouchPortOk = false
+        touchDropHinted.set(false)
     }
 
     private fun startReader(name: String, body: () -> Unit) {

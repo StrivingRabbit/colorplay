@@ -31,8 +31,11 @@ object AppVersion {
      * 安装 0.1.2**，按规范回同一 code 重建并覆盖同名产物 → 标记 `r2`，让日志
      * （`ColorPlay Next 0.1.2 #r2 … 就绪`）能与首版 0.1.2 区分，避免历史上三次装错包。
      * 下次若再同 code 重建，依次 `r3` / `r4`；正式发版前清空。
+     *
+     * 0.1.2 r2 已由用户真机日志首行自证装机（`应用版本: 0.1.2 #r2`），因此下一版
+     * 必须 +1 → **0.1.3 / 103**，日志头自带版本号即可区分，构建标记清空。
      */
-    const val BUILD_TAG = "r2"
+    const val BUILD_TAG = ""
 
     @Volatile
     private var cached: String? = null

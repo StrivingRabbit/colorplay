@@ -69,6 +69,7 @@ import com.emxxme.colorplaynext.util.DebugFileLog
 import com.emxxme.colorplaynext.util.MicDumpWriter
 import com.emxxme.colorplaynext.util.SessionTrace
 import com.emxxme.colorplaynext.util.SysShell
+import com.emxxme.colorplaynext.util.TouchDiagnostics
 import com.emxxme.colorplaynext.video.StreamFps
 import com.emxxme.colorplaynext.video.VideoCanvasMode
 import com.emxxme.colorplaynext.video.VideoSender
@@ -5011,6 +5012,10 @@ object SessionController {
                             }
                         }
                         if (setup != null) {
+                            // 0.1.3：每轮会话重新开始取证（保留本机 CarLife 端口/画布状态）。
+                            TouchDiagnostics.reset()
+                            TouchDiagnostics.eventPort = setup.eventPort
+                            TouchDiagnostics.hidDeviceCount = setup.hidDeviceUuids.size
                             connectBudget.enter(ConnectStage.FIRST_FRAME)
                             // 记录会话凭据：投影授权晚于连接时用于动态补启音频。
                             // 用 client.currentEndpoint 而非 effectiveEndpoint：配对期间
@@ -5031,6 +5036,7 @@ object SessionController {
                                 }
                                 when (command["type"]) {
                                     "hidSendReport" -> {
+                                        TouchDiagnostics.hidReportsSeen++
                                         val uuid = command["uuid"]?.toString()
                                         val report = command["hidReport"] as? ByteArray
                                         // 车机媒体键（Consumer Control）走 hidSendReport 通路，
@@ -5140,6 +5146,7 @@ object SessionController {
                                             }
                                             touchLogCount++
                                             contacts.forEach {
+                                                TouchDiagnostics.contactsRouted++
                                                 TouchRouter.onContact(
                                                     context.applicationContext,
                                                     it,
@@ -5267,8 +5274,20 @@ object SessionController {
                             client.assertModes()
                             // HID 输入模式武装：/info hidDevices（奥迪字符串 "0"/"1"，触摸="1"）。
                             // display features=0x08（高保真触摸）已声明，缺这步车机不发 hidSendReport。
-                            setup.hidDeviceUuids.forEach { uuid ->
-                                client.sendHidSetInputMode(uuid, mode = 0)
+                            // 0.1.3：uuids 为空是最容易被日志漏掉的一类「画面/音频正常但触摸全无」，
+                            // 以前只有一行 `hidDevices 解析结果 uuids=[]`，没有结论。
+                            val hidUuids = setup.hidDeviceUuids
+                            if (hidUuids.isEmpty()) {
+                                appendLog(
+                                    "AIRPLAY: ⚠ /info 没有 hidDevices（uuids=[]）——本轮不发 " +
+                                        "hidSetInputMode，车机通常也不会发 hidSendReport（画面/音频仍可正常）",
+                                )
+                            }
+                            hidUuids.forEach { uuid ->
+                                TouchDiagnostics.hidSetInputModeSent++
+                                if (client.sendHidSetInputMode(uuid, mode = 0)) {
+                                    TouchDiagnostics.hidSetInputModeOk++
+                                }
                             }
                             val screen = client.runScreenStream(sessionKey, setup.displayUuid)
                             if (screen != null) {
@@ -5286,7 +5305,25 @@ object SessionController {
                                 // iAP 隧道（type-130）：车机→手机的 iAP2 数据（触摸 HID 载体）。
                                 // 建立失败不阻塞会话（触摸不可用但视频照常）。
                                 val tunnel = client.runIapTunnel(sessionKey)
+                                TouchDiagnostics.iapTunnelOk = tunnel != null
+                                val iapHidHinted = java.util.concurrent.atomic.AtomicBoolean(false)
+                                // 0.1.3：把触摸五段链路的取证结果一次落到日志与首页状态行，
+                                // 用户不必再「导出全部」才能看到断在哪一段。
+                                appendLog(TouchDiagnostics.summary())
                                 tunnel?.onIapMessage = { frame ->
+                                    // 0.1.3：iAP2 0x6802 是另一条可能的触摸载体。当前
+                                    // VirtualIap2Link 只把它解析成媒体键，没有 Digitizer
+                                    // 触摸入口——若盒子把触摸走这里，画面/音频正常而触摸全无。
+                                    // 先如实计数 + 一次性点明，不盲改解析路由。
+                                    if (frame.messageId == Iap2MessageIds.ACCESSORY_HID_REPORT) {
+                                        TouchDiagnostics.hidReportsSeen++
+                                        if (iapHidHinted.compareAndSet(false, true)) {
+                                            appendLog(
+                                                "TUNNEL: ⚠ 车机 iAP2 0x6802 HID 报告已到达；本版只按媒体键解析，" +
+                                                    "触摸未接入该通路（若车机触摸走 iAP2，需要下一版补 Digitizer 解析）",
+                                            )
+                                        }
+                                    }
                                     // 触摸证据采集：先全量记录，格式确认后接 TouchRouter
                                     if (frame.messageId != 0x0000) {
                                         val hex = frame.body.joinToString(" ") { "%02x".format(it) }
@@ -5351,6 +5388,8 @@ object SessionController {
                                     // CarLife 劫持链路用自己的坐标映射（车机视图 → 手机视频），
                                     // 这里只需把车机通告的视图尺寸交给它
                                     CarLifeHijack.setViewSize(setup.displayWidth, setup.displayHeight)
+                                    TouchDiagnostics.carLifeCanvas =
+                                        "${setup.displayWidth}x${setup.displayHeight}"
                                     // 同时把车机真实分辨率转给 CarLife 引擎（98311 width/height），
                                     // 让引擎按车机画布编码——取代此前写死的 1920×1080 白申请。
                                     // 只转「车机真正通告过」的画布：displayFromCar=false 是手机

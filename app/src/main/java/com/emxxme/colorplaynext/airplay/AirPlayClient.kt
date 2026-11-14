@@ -16,6 +16,7 @@ import com.emxxme.colorplaynext.net.EndpointHosts
 import com.emxxme.colorplaynext.protocol.ProtocolAudit
 import com.emxxme.colorplaynext.util.DeviceIdentity
 import com.emxxme.colorplaynext.util.SessionTrace
+import com.emxxme.colorplaynext.util.TouchDiagnostics
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -1416,7 +1417,13 @@ class AirPlayClient(
         log("AIRPLAY: hidDevices 解析结果 uuids=$parsedHidUuids")
         val info =
             SetupInfo(
-                eventPort = portOf(root["eventPort"]),
+                // 0.1.3：事件端口以 SETUP 应答为准；部分车机只在 /info 里下发
+                // eventPort，SETUP 应答不带这一项。旧实现直接取 SETUP 的 0 →
+                // connectEventChannel 跳过 → 画面/音频照常、触摸与媒体键全收不到。
+                // 这里只在 SETUP 没给时回退到 /info，不改变有值时的行为。
+                eventPort =
+                    portOf(root["eventPort"]).takeIf { it != 0 }
+                        ?: portOf(infoRoot?.get("eventPort")),
                 timingPort = portOf(root["timingPort"]),
                 keepAlivePort = root["keepAlivePort"]?.let(::portOf)?.takeIf { it != 0 },
                 enabledFeatures = (root["enabledFeatures"] as? List<*>)?.map { it.toString() }.orEmpty(),
@@ -3306,11 +3313,20 @@ class AirPlayClient(
         setup: SetupInfo,
         onCommand: (Map<*, *>) -> Unit = {},
     ): Boolean {
+        TouchDiagnostics.eventPort = setup.eventPort
         if (setup.eventPort == 0) {
-            log("EVENT: SETUP 未提供 eventPort，跳过")
+            TouchDiagnostics.eventChannelOk = false
+            log(
+                "EVENT: ⚠ SETUP 与 /info 都未提供 eventPort——事件通道无法建立，" +
+                    "触摸/车机媒体键本轮收不到（视频与音频仍可继续）",
+            )
             return false
         }
-        val host = receiverHost() ?: return false
+        val host = receiverHost() ?: run {
+            TouchDiagnostics.eventChannelOk = false
+            log("EVENT: ⚠ 接收端地址未知，事件通道无法建立（触摸本轮收不到）")
+            return false
+        }
         try {
             val socket = Socket()
             socket.connect(InetSocketAddress(resolveAddress(host), setup.eventPort), 5_000)
@@ -3320,6 +3336,7 @@ class AirPlayClient(
             // 用户报「1.0.11 后车机导航播报无声」——音频数据面虽走独立 UDP，但音频 SETUP、
             // SET_PARAMETER(volume)、feedback 心跳全走这条控制通道，先在 socket 级把变量
             // 收回到与 1.0.10 完全一致的行为（视频数据口的 keepalive 保留，与音频无关）。
+            TouchDiagnostics.eventChannelOk = true
             log("EVENT: ✓ 已连接事件通道 $host:${setup.eventPort}（${if (sessionKey != null) "加密" else "明文"}）")
             val cipher =
                 sessionKey?.let { secret ->
@@ -3450,7 +3467,8 @@ class AirPlayClient(
         } catch (error: IOException) {
             // 返回值给调用方判定「半握手」用：SETUP 回 200 但事件口拒绝连接，
             // 是车机侧 CarPlay 服务没起来的典型形态（2026-11-02 MBUX 两轮实测）。
-            log("EVENT: 连接失败 - ${error.message}")
+            TouchDiagnostics.eventChannelOk = false
+            log("EVENT: 连接失败 - ${error.message}（事件通道未建立，触摸本轮收不到；视频/音频仍可继续）")
             // 端口**拒绝**（不是超时）是车机那半边没在监听的硬证据：交给「车机端 CarPlay
             // 是否已退出」的判定，与「本轮要不到 0x4301」同时成立即可判死（CarPlayUplinkHealth）。
             val reason = error.message.orEmpty()

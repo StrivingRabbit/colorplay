@@ -7,6 +7,7 @@ import com.emxxme.colorplaynext.media.MediaSessionsState
 import com.emxxme.colorplaynext.util.CarLifeEngine
 import com.emxxme.colorplaynext.util.CarLifeLauncher
 import com.emxxme.colorplaynext.util.LaunchBudget
+import com.emxxme.colorplaynext.util.TouchDiagnostics
 import com.emxxme.colorplaynext.video.FirstFramePolicy
 import com.emxxme.colorplaynext.video.VideoSender
 import java.net.InetSocketAddress
@@ -318,6 +319,9 @@ object CarLifeHijack {
 
     @Volatile
     private var viewH = 0
+
+    /** 触摸被丢弃原因的一次性提示（每轮守候复位一次，避免每个触点刷屏）。 */
+    private val touchDiagHinted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
      * 车机真实分辨率（编码分辨率申请）。
@@ -785,6 +789,16 @@ object CarLifeHijack {
         val cachedCanvas = CarCanvasMemory.last(context)
         initialCanvasW = cachedCanvas?.first ?: CarCanvasMemory.DEFAULT.first
         initialCanvasH = cachedCanvas?.second ?: CarCanvasMemory.DEFAULT.second
+        // 0.1.3：触摸坐标域同样用缓存兜底。旧实现 viewW/H 只在 AirPlay SETUP 的
+        // setViewSize() 里写，进程冷启动 / 本轮 SETUP 没跑到时为 0，handleTouch 会
+        // 静默吞掉全部触点。缓存是「上次连过的车机画布」，不保证等于本次，但比 0
+        // 可用；一旦 SETUP 到了，真实值会覆盖它。
+        if (viewW <= 0 || viewH <= 0) {
+            viewW = initialCanvasW
+            viewH = initialCanvasH
+            TouchDiagnostics.carLifeCanvas = "${viewW}x${viewH}（缓存兜底）"
+        }
+        touchDiagHinted.set(false)
         log(
             if (cachedCanvas != null) {
                 "CARLIFE: 上次车机画布 ${cachedCanvas.first}×${cachedCanvas.second}（缓存）" +
@@ -1607,6 +1621,9 @@ object CarLifeHijack {
     ) {
         viewW = width
         viewH = height
+        if (width > 0 && height > 0) {
+            TouchDiagnostics.carLifeCanvas = "${width}x${height}"
+        }
     }
 
     /**
@@ -1689,17 +1706,46 @@ object CarLifeHijack {
      * 码流 1280×720、车机画布 1412×654 时横竖向各缩 10%，拖拽位移同比变小、
      * 松手落点偏移（v0.2.15 引入的问题，v0.2.17 撤销）。
      */
+    /**
+     * 触摸被吞掉时留一条带现场快照的诊断（每轮只报第一条原因）。
+     *
+     * 0.1.3 之前这四个 return 全部静默：真车「画面会动、有声音、触摸没反应」时
+     * 日志一行都没有，只能靠猜。状态行另有 [TouchDiagnostics.statusLine] 常驻显示。
+     */
+    private fun touchDiag(why: String) {
+        if (touchDiagHinted.compareAndSet(false, true)) {
+            logSink?.invoke(
+                "CARLIFE: ⚠ 触摸被丢弃（$why）——isActive=$isActive " +
+                    "client=${client != null} view=${viewW}x${viewH} " +
+                    "9340=${TouchDiagnostics.carLifeTouchPortOk}",
+            )
+        }
+    }
+
     fun handleTouch(
         slot: Int,
         x: Int,
         y: Int,
         down: Boolean,
     ): Boolean {
-        if (!isActive) return false
+        if (!isActive) {
+            touchDiag("劫持未激活")
+            return false
+        }
         // HID 触摸报文最多两槽（TouchReports.SLOTS）；再多的槽位直接吞掉，避免漏到注入路径
-        if (slot < 0 || slot > 1) return true
-        val hu = client ?: return true
-        if (viewW <= 0 || viewH <= 0) return true
+        if (slot < 0 || slot > 1) {
+            touchDiag("槽位 $slot 越界")
+            return true
+        }
+        val hu = client
+        if (hu == null) {
+            touchDiag("CarLife 客户端为空")
+            return true
+        }
+        if (viewW <= 0 || viewH <= 0) {
+            touchDiag("车机视图尺寸未设置")
+            return true
+        }
 
         val now = android.os.SystemClock.uptimeMillis()
         val tx = x.coerceIn(0, viewW - 1)

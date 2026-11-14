@@ -61,6 +61,7 @@ import com.emxxme.colorplaynext.util.Bg
 import com.emxxme.colorplaynext.util.DeviceIdentity
 import com.emxxme.colorplaynext.util.LogExporter
 import com.emxxme.colorplaynext.util.SysShell
+import com.emxxme.colorplaynext.util.TouchDiagnostics
 import com.emxxme.colorplaynext.video.StreamFps
 import java.util.Locale
 
@@ -1406,7 +1407,16 @@ class MainActivity : AppCompatActivity() {
                     "等待本机引擎监听 7240（" + CarLifeHijack.launchStatusLine(this) +
                         "）—— 点此重启守候"
             }
-        if (carLifeStatus.text != text) carLifeStatus.text = text
+        // 0.1.3：画面已通但只有触摸不行时，把断点直接摆到状态行。以前这些判据
+        // 只散落在文件日志里，而用户导出的常是「仅本次启动」，定位要靠反复重抓。
+        val touchLine =
+            if (SessionController.videoSender?.isVideoFlowing == true || CarLifeHijack.isAttached) {
+                "\n" + TouchDiagnostics.statusLine()
+            } else {
+                ""
+            }
+        val full = text + touchLine
+        if (carLifeStatus.text != full) carLifeStatus.text = full
     }
 
     private fun tickHero() {
