@@ -990,6 +990,26 @@
 .method public j([B)Z
     .locals 5
 
+    # ColorPlay 1.0.4-beta.15：RSA 分支改为本地验签（MfiVerify），
+    # 兼容 SHA-256 等标准摘要编码，并输出失败原因。
+    # 返回 null 表示不是 RSA（EC 由下面的原生实现继续处理），行为不变。
+    iget-object v0, p0, Lcom/colorplay/app/core/m5;->a:Ljava/security/cert/X509Certificate;
+
+    iget-object v1, p0, Lcom/colorplay/app/core/m5;->b:[B
+
+    invoke-static {v0, v1, p1}, Lcom/colorplay/app/MfiVerify;->verify(Ljava/security/cert/X509Certificate;[B[B)Ljava/lang/Boolean;
+
+    move-result-object v0
+
+    if-eqz v0, :cp_mfi_legacy
+
+    invoke-virtual {v0}, Ljava/lang/Boolean;->booleanValue()Z
+
+    move-result v0
+
+    return v0
+
+    :cp_mfi_legacy
     .line 1
     array-length v0, p1
 

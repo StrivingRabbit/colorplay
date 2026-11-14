@@ -5245,6 +5245,29 @@
 
     .line 866
     :cond_1b
+    # ColorPlay 1.0.4-beta.15：挑战签名不通过时的兼容放行。
+    # 只在「证书指纹此前已通过校验并被记住」（B0=0，非首次使用）时允许继续；
+    # 首次使用、指纹不符、证书解析失败一律走下面的原逻辑拒绝。
+    # 放行会写一行 MFI_KEY_POSSESSION_UNVERIFIED_PINNED_ACCEPT，导出日志可见。
+    iget-boolean v2, p0, Lcom/colorplay/app/core/a3;->B0:Z
+
+    if-eqz v2, :cp_mfi_strict
+
+    invoke-static {}, Lcom/colorplay/app/MfiVerify;->pinnedAccept()Z
+
+    move-result v2
+
+    if-eqz v2, :cp_mfi_strict
+
+    const-string v0, "MFI_KEY_POSSESSION_UNVERIFIED_PINNED_ACCEPT"
+
+    iget-object v2, p0, Lcom/colorplay/app/core/a3;->a:Lcom/colorplay/app/core/a3$c;
+
+    invoke-interface {v2, v0}, Lcom/colorplay/app/core/a3$c;->h(Ljava/lang/String;)V
+
+    goto :goto_8
+
+    :cp_mfi_strict
     :try_start_3
     new-instance p0, Ljava/io/IOException;
 

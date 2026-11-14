@@ -552,6 +552,33 @@ public final class SessionGuard {
         }
     }
 
+    /**
+     * 供其它补丁类投递一条<b>已格式化好</b>的诊断（不再加 SESSION_GUARD 前缀）。
+     *
+     * <p>典型用法是 {@link MfiVerify}：它跑在原生 MFi 校验里，拿不到 Context，
+     * 不能直接调 {@code c0.g}，但它的结论必须出现在用户导出的日志里，否则
+     * 「车机换了签名编码」和「车机签错了」在日志上完全一样。走本类已有的
+     * 出队通道即可，队列上限与丢弃策略完全一致。</p>
+     */
+    public static void post(String line) {
+        if (line == null || line.length() == 0) {
+            return;
+        }
+        try {
+            Log.i(TAG, line);
+        } catch (Throwable ignored) {
+        }
+        try {
+            synchronized (LOCK) {
+                if (OUT.size() >= OUTBOX_MAX) {
+                    OUT.removeFirst();
+                }
+                OUT.addLast(line);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 由 {@code AudioRescue.pollOutbox()} 每次取一条；诊断随正常日志流写出。 */
     public static String poll() {
         if (!ENABLED) {

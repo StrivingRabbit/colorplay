@@ -142,6 +142,14 @@ public final class AutoConnectMode {
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
     public static final String BUILD_REV = "1.0.4-beta.15";
 
+    /**
+     * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
+     *
+     * <p>beta.15 有过两份内容不同的包（首份只有音频/冻结补偿；第二份追加了
+     * MFi 挑战签名兼容）。版本号相同，靠这一位区分手机里装的是哪一份。</p>
+     */
+    public static final String BUILD_TAG = "r2";
+
     private static final String TAG = "AutoConnectMode";
 
     private static final String PREFS = "wireless-ui";
@@ -1257,6 +1265,7 @@ public final class AutoConnectMode {
         sLastBootTrace = now;
         log(c, "BOOT app=" + appVersion(c)
                 + " rev=" + BUILD_REV
+                + " tag=" + BUILD_TAG
                 + " auto=" + (auto ? 1 : 0)
                 + " mode=" + (wifiMode ? "wlan" : "bt")
                 + " addr=" + (hasAddr ? 1 : 0)

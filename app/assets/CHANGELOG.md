@@ -19,9 +19,9 @@
 # ColorPlay 1.0.4-beta.15 更新日志
 
 版本：1.0.4-beta.15（versionCode 1000415）
-更新日期：2026-11-13
+更新日期：2026-11-13（2026-11-14 追加第六节 MFi 兼容，同一 versionCode 重建，`tag=r2`）
 基线：**1.0.4-beta.14**（用户已装到手机，故新开版本号，不在 `1000414` 上覆盖第二个内容不同的包）
-性质：**参考 CarPToCarL（同角色开源工程）的音频看门狗 / 冻结恢复经验，修复声音消失、声音卡顿、连接不上的已知缺陷**
+性质：**参考 CarPToCarL（同角色开源工程）的音频看门狗 / 冻结恢复经验，修复声音消失、声音卡顿、连接不上的已知缺陷**；<br>追加：**MFi 挑战签名兼容**（真机连接不上的直接原因，见第六节）
 
 背景：用户要求「参考 CarPToCarL，尽可能修复已知 bug，重点关注声音卡顿、声音消失、
 连接卡顿、连接慢、连接不上」。逐条核对后，CarPToCarL 的大部分协议层修复
@@ -75,6 +75,72 @@ CarPToCarL `process-freeze-recovery.md` 的结论：**「只观测不够，必�
 - 手点 25s / 自动 8min、守护 8 分钟窗口、2/4/8/16/30s 退避、3 分钟恢复期：
   已验证参数一律未动。
 - 音频静音保活泵：原生引擎已在补静音帧，补丁层再起一条泵只会打架。
+
+## 六、MFi 挑战签名兼容（连接不上，2026-11-14 追加，`tag=r2`）
+
+### 真机现象
+
+2026-11-14 的导出日志里，beta.14 连续三次会话都停在同一处，`authenticated=false`：
+
+```
+Wireless bootstrap stopped: IOException: MFI_CHALLENGE_SIGNATURE_FAILED
+  last_tx=AA02 last_rx=AA03 waiting=ACCESSORY_AUTHENTICATION
+```
+
+时间轴：蓝牙链路建立 → IAP2 链路协商与识别全部成功（`IAP2_IDENTIFIED`）→
+手机发挑战 `AA02`（40 B）→ 车机回 `AA03`（138 B，即 128 字节 RSA 签名）→
+**校验不通过**，0.5 s 后整条会话被拆掉，车机每约 7 s 重连一次循环失败。
+
+### 为什么不是本工程引入的问题
+
+| 证据 | 结论 |
+|---|---|
+| `a3.smali` / `m5.smali` / `y2.smali` 自基线提交以来**零改动**（`git log` 逐文件核对） | MFi 判定逻辑是原厂的，1.0.4 的任何补丁都没碰它 |
+| 同一台手机（PYB110 / 17.0.1.201）在 2026-11-08 用 1.0.3.3 对同一车机 **MFi 成功 12 次** | 手机、系统版本、车机都能通过，说明不是「平台不支持」 |
+| 成功样本与今天的报文尺寸完全一致：AA01 918 B、AA02 40 B、AA03 138 B | 证书链、挑战长度、签名长度都没变，变的是签名内容 |
+| 原生实现只在 RSA 分支用 `Cipher("RSA/ECB/PKCS1Padding")` 解签，再与 `DigestInfo(SHA-1) || 挑战值` 逐字节比较 | 车机只要换了摘要编码（如固件升级到 SHA-256），比较必然失败，且报错文本与「签名被伪造」完全相同 |
+
+### 修复
+
+1. **本地 RSA 验签**（新增 `MfiVerify`）：`modPow` 还原编码块 → 自剥
+   PKCS#1 v1.5 填充 → 依次匹配三种**同一含义**的编码：
+
+   | 变体 | 编码 |
+   |---|---|
+   | `sha1-challenge` | `DigestInfo(SHA-1) || challenge`（原实现，位级等价） |
+   | `sha1-sha1` | `DigestInfo(SHA-1) || SHA-1(challenge)` |
+   | `sha256-sha256` | `DigestInfo(SHA-256) || SHA-256(challenge)` |
+
+   三种都要求对方用证书对应私钥对**本次新鲜挑战**签名，因此**不降低安全性**，
+   只是兼容不同固件的写法。EC 证书返回 `null`，原实现照旧接管，一行没改。
+
+2. **失败原因可判读**：导出日志新增
+   `MFI_RSA_VERIFY ok=… variant=… / reason=pad-prefix|pad-short|pad-separator|digest-mismatch|sig-range|sig-too-long|key-size key=… sig=… challenge=… digest=sha1|sha256|other`。
+   下一份真机日志能直接区分「换了编码」「私钥换了」「回的根本不是签名」。
+
+3. **已信任车机的兼容放行**：三种编码都不匹配时，仅当 `a3.B0 == 0`
+   （证书指纹此前已通过校验并被记住，**非首次使用**）且
+   `MfiVerify.ALLOW_PINNED_ACCEPT` 为 `true`，才继续连接，并写
+   `MFI_KEY_POSSESSION_UNVERIFIED_PINNED_ACCEPT`。首次使用、指纹不符、
+   证书解析失败一律照旧拒绝。改成 `false` 重建即恢复严格模式。
+
+4. **版本自证**：`CONNSEL_BOOT` 增加 `tag=`（本份为 `r2`）。beta.15 有两份
+   内容不同的包，版本号相同，靠这一位区分手机里装的是哪一份。
+
+### 验证
+
+- 离线单测（`keytool` 生成 RSA-1024 自签证书 + `Cipher` 造三种编码）8 项
+  全部 PASS：三种变体判真；无 DigestInfo、篡改一字节、错误挑战判否；
+  空签名与 EC 证书返回 `null`（交回原实现）；
+- `dexdump` 回读确认两处挂钩：`m5.j` 先调 `MfiVerify.verify`（非 RSA 落到
+  原实现）；`a3.a0` 的放行分支为 `iget-boolean B0 → if-eqz → pinnedAccept → throw`；
+- 模拟器覆盖安装，启动与自证行无回归。
+
+### 风险（写在明处）
+
+放行意味着**这一台车机不再由签名证明身份**：任何能出示同一张证书的设备
+都能被当作它。门槛是「证书指纹此前已通过校验并被记住」，且首次使用不放行。
+若你更看重严格校验，把 `ALLOW_PINNED_ACCEPT` 改 `false` 重建即可。
 
 ---
 
