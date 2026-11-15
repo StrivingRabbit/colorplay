@@ -462,7 +462,7 @@ public final class AudioRescue {
         if (lastPackets >= 0L && packets > lastPackets) {
             /* 包数在增长 = 链路确实活着（管线卡死时也算「连着但音频不动」）。
                这是「热恢复」最硬的一条存活证据：连接侧靠它区分「断开后恢复」
-               与「冷启动」，前者 40 秒就拨号、后者才等 8 分钟。
+               与「冷启动」，前者 40 秒就拨号、后者才等 5 分钟。
                noteAlive 内部有 20 秒落盘节流，这里每秒都可能走到。 */
             AutoConnectMode.noteAlive(appCtx);
             /* 确认在真出声：结束重试链、清计数、顺手清掉过期的失败状态 */

@@ -109,6 +109,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       <td>最近一次手动接管；进程被回收后 {@link #firstHitDelayMs()} 靠它兜底</td></tr>
  *   <tr><td>{@code last_connect_ms}</td><td>{@link #cancelGuard}</td>
  *       <td>守护挂上到连好的耗时，只给面板自检卡片显示</td></tr>
+ *   <tr><td>{@code last_alive_at}</td><td>{@link #noteAlive}（墙钟）</td>
+ *       <td>最近一次确认会话真活着；5 分钟内 → 首击走 40 秒档</td></tr>
+ *   <tr><td>{@code ever_connected}</td><td>{@link #noteAlive}</td>
+ *       <td>这台车机曾经真的连通过（不过期）；决定首击走 40 秒还是 5 分钟</td></tr>
  * </table>
  * handle 不落盘，是刻意设计，不是遗漏。后三键与 Dashboard 共享，
  * 改名字必须同时改两边；本轮已把字面量提成常量，避免散落。</p>
@@ -140,7 +144,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.17";
+    public static final String BUILD_REV = "1.0.4-beta.18";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
@@ -164,18 +168,36 @@ public final class AutoConnectMode {
     private static final String KEY_CONNECT_MS = "last_connect_ms";
     /** 最近一次「确认会话真的活着」的墙钟时刻，用于跨进程判断「刚才还连着」。 */
     private static final String KEY_ALIVE_AT = "last_alive_at";
+    /**
+     * 这台车机是否<b>曾经真的连通过</b>（跨进程、不设过期）。
+     *
+     * <p>只用于 {@link #firstHitDelayMs()} 选档：连过一次就说明「手机能被这台车机
+     * 接受主动拨号」，不必再按全新配对那样保守等 5 分钟。</p>
+     */
+    private static final String KEY_EVER = "ever_connected";
 
-    /* ---- 热恢复（1.0.4-beta.17）----
-       原来所有非手动入口的首次主动拨号都等 {@link #FIRST_HIT_PASSIVE_MS}（8 分钟），
-       依据是「别挡住车机自己连进来的 5.8~12.6 秒」。但那个延迟本意是给
-       <b>冷启动 / 开机</b>用的 —— 那时候车机可能还没上电。断开后的恢复不是这种
-       场景：车机就在旁边、几秒前还连着，它要么自己 10 秒内回来，要么根本不会回来
-       （这时我们得拨）。等 8 分钟等于「这次自动恢复没有下文」，用户看到的就是
-       「自动恢复连不上」，而手动点一下 25 秒就连上了。
-       所以按「最近有没有真的连通过」分两档：连过 → 40 秒就拨；没连过 → 仍 8 分钟。 */
+    /* ---- 首击延迟的三档（1.0.4-beta.18）----
+       原来所有非手动入口的首次主动拨号都等 {@link #FIRST_HIT_PASSIVE_MS}
+       （beta.17 及更早是 8 分钟），依据是「别挡住车机自己连进来的 5.8~12.6 秒」。
+       但那个延迟本意是给 <b>全新配对 / 开机冷启动</b>用的 —— 那时候车机可能还没上电。
+       11-15 13:47 的真机日志把这条前提推翻了：打开 App 后会话进入
+       {@code RFCOMM_LISTENING_SELECTED_PEER} 被动监听，<b>140 秒里车机一次都没来连</b>；
+       同一台车机在 13:50:28 由手机主动拨号（手点后 25 秒）只用了 <b>0.35 秒</b>就 CONNECTED。
+       也就是说这台车机根本不会主动回来，全部指望我们拨 —— 而自动路径在等 8 分钟，
+       用户看到的就是「自动连不上」，手动点一下立刻好。
+
+       现在按「手里的证据有多硬」分三档，都远大于车机入站实测的 12.6 秒，
+       不会挡住「车机自己回来」那条路：
+       <ul>
+         <li>手点（进程内或 60 秒内的落盘记录）→ 25 秒；</li>
+         <li>这台车机曾经连通过（含 5 分钟内刚活着）→ 40 秒；</li>
+         <li>从未连通过（全新配对 / 首次使用）→ 5 分钟。</li>
+       </ul> */
     private static final long HOT_RECOVERY_WINDOW_MS = 300000L;
-    /** 热恢复时首次主动拨号的延迟：给车机 40 秒自己回来，不回来我们就拨。 */
-    private static final long FIRST_HIT_HOT_MS = 40000L;
+    /** 已知车机的首次主动拨号延迟：给车机 40 秒自己回来，不回来我们就拨。 */
+    private static final long FIRST_HIT_KNOWN_MS = 40000L;
+    /** 进程内是否已经把 {@link #KEY_EVER} 写过一次，避免每次存活打点都重复写。 */
+    private static volatile boolean sEverPersisted;
     /** 存活打点的落盘节流：音频流每秒都在报，不能每次都 apply()。 */
     private static final long ALIVE_PERSIST_GAP_MS = 20000L;
 
@@ -212,8 +234,11 @@ public final class AutoConnectMode {
        46 秒就退了，而原生 recovery 还在跑第 2、3 轮（整轮约 6 分钟），
        等于该接的地方一次都没接住。
        现在改成：窗口 8 分钟、间隔 2/4/8/16/30 秒退避、上限 20 次。
-       8 分钟这个值与 {@code q0} 里主动连接的 8 分钟首击对齐 ——
-       这段时间内如果车机自己连进来，全程零干扰；服务若中途挂掉，守护负责拉起。 */
+       窗口比首次主动拨号（{@link #FIRST_HIT_PASSIVE_MS}，beta.18 起 5 分钟）
+       更长是刻意的：拨号只是「我们主动去敲」，失败后会话仍在被动监听，
+       守护要能把「车机晚一点自己回来」也一并接住。
+       （beta.17 及更早两者都是 8 分钟，拨号刚发出守护就同时收手，
+       排了一次没人等的队。） */
     private static final long GUARD_FIRST_MS = 2000L;
     private static final long GUARD_WINDOW_MS = 480000L;
     /* 20 次：2+4+8+16+30×15 ≈ 472 秒，正好卡在 8 分钟窗口内侧，
@@ -423,6 +448,12 @@ public final class AutoConnectMode {
         if (a == null) {
             return;
         }
+        /* 用户把界面拉到前台了 —— 这是本次会话最强的一条「意图」证据，
+           记在入口而不是「即将 start()」之前：后者会被
+           {@code skipped-throttled} / {@code session already running} 这类分支
+           提前返回绕过，而那两种情况往往正是「会话刚被别人启动、用户正盯着
+           界面等」的时刻，恰恰最该走 25 秒档。 */
+        sUiIntentAt = SystemClock.elapsedRealtime();
         try {
             SharedPreferences p = prefs(a);
             boolean auto = p.getBoolean(KEY_AUTO, false);
@@ -882,64 +913,115 @@ public final class AutoConnectMode {
        19:21 那次「点重新连接」白拨 45 秒（4 次 × 7.7s）车机一次没进来，
        就是这个原因。
 
-       现在按发起方给出延迟：用户手点 → 25 秒（仍远小于车机开机需要的 60~80 秒，
-       但足以让车机先自己连进来）；自动连接 / 开机 / 后台守护 → 8 分钟。
+       现在按发起方给出延迟（1.0.4-beta.18 起三档，详见 {@link #firstHitDelayMs()}）：
+       用户手点 / 刚自己打开 App → 25 秒（仍远小于车机开机需要的 60~80 秒，
+       但足以让车机先自己连进来）；这台车机曾经连通过 → 40 秒；从未连通过 → 5 分钟。
        兜底都还在，只是晚一点，不再抢在那 5~13 秒的窗口里。
 
        实现上用「最近一次用户手点的时刻」而不是布尔标志：服务在另一个执行时序里
        读这个值，布尔标志容易被随后的 start() 覆盖成 false，把用户的手点降级成
-       8 分钟。时间戳方案下，「手点后 60 秒内」天然生效，不依赖任何重置。
-       25 秒的延迟必须留在这个 60 秒窗口之内，否则读到的会是 8 分钟。
+       长延迟。时间戳方案下，「手点后 60 秒内」天然生效，不依赖任何重置。
+       25 秒的延迟必须留在这个 60 秒窗口之内，否则会读到下一档。
 
        <b>1.0.4-beta.14：时间戳另存一份到 prefs</b>。静态字段在进程回收后归零，
        而 ColorOS 速冻后「手点 → 服务起来」完全可能跨进程。{@code q0.smali} 调的是
        无参静态方法、拿不到 Context，所以由 {@link #prefs(Context)} 顺手缓存
        Application Context，让这里也能读落盘值。开机广播那条路不经过 App，
-       自然读不到，正好按自动连接走 8 分钟。 */
+       读不到手点时间戳，按「曾经连过 / 从未连过」分档。 */
     private static volatile long sManualAt;
     /** 最近一次「确认会话真的活着」的时刻（{@code elapsedRealtime}），0 = 本进程没见过。 */
     private static volatile long sLastAliveAt;
     /** 最近一次「用户手动接管」的时刻（{@code elapsedRealtime}），供 Dashboard 让位。 */
     private static volatile long sUserTakeoverAt;
+    /**
+     * 最近一次「用户自己把 App 界面拉到前台」的时刻（{@code elapsedRealtime}）。
+     * 0 = 本进程没有过。
+     *
+     * <p>写点在 {@link #autoConnect(Activity)} 入口，包括被
+     * {@code skipped-throttled} / {@code session already running} 提前返回的那些调用 ——
+     * 那两种恰恰是「会话刚起来、用户正盯着界面等」的时刻。</p>
+     */
+    private static volatile long sUiIntentAt;
 
     /** 手点车机后多久之内仍按「用户主动」处理首次连接。 */
     private static final long MANUAL_FAST_WINDOW_MS = 60000L;
+    /** UI 意图的有效窗口：会话进程冷启动 + 前置检查通常 2 秒内，30 秒极宽松。 */
+    private static final long UI_INTENT_WINDOW_MS = 30000L;
 
     /**
      * 给 q0.smali 调用：本次会话的首次主动连接该等多久。
      *
-     * <p>三档（1.0.4-beta.17 起）：</p>
+     * <p>三档（1.0.4-beta.18 起，见类首 {@code KEY_EVER} 处的事故说明）：</p>
      * <ul>
-     *   <li><b>手动</b>（60 秒内点过连接/重连）→ 25 秒；</li>
-     *   <li><b>热恢复</b>（5 分钟内确认过会话活着）→ 40 秒：车机就在旁边，
-     *       给它 40 秒自己回来，不回来我们立刻拨，而不是干等 8 分钟；</li>
-     *   <li><b>冷启动</b>（其余情况：开机、进程被杀后自动连）→ 8 分钟：
-     *       这时车机可能还没上电，早拨只会占着链路。</li>
+     *   <li><b>手动 / UI 意图</b>（60 秒内点过连接，或刚自己打开 App 触发自动连接）→ 25 秒；</li>
+     *   <li><b>已知车机</b>（曾经连通过，含 5 分钟内刚活着）→ 40 秒；</li>
+     *   <li><b>全新配对</b>（从未连通过：刚配对、刚装 App）→ 5 分钟。</li>
      * </ul>
+     *
+     * <p>每次都写一行 {@code CONNSEL_first hit delay=…ms tier=…} 自证。之前这条
+     * 延迟是隐性常量：日志里只有 {@code ACTIVE_FALLBACK_SCHEDULED}，看不出排的是
+     * 25 秒还是 8 分钟，13:47 那次「自动连不上」只能靠代码反推。</p>
      */
     public static long firstHitDelayMs() {
         long at = sManualAt;
         if (at != 0L && SystemClock.elapsedRealtime() - at < MANUAL_FAST_WINDOW_MS) {
-            return FIRST_HIT_MANUAL_MS;
+            return firstHit(FIRST_HIT_MANUAL_MS, "manual");
+        }
+        /* 用户刚自己打开 App 触发的自动连接：和手点同档。 */
+        long ui = sUiIntentAt;
+        if (ui != 0L && SystemClock.elapsedRealtime() - ui < UI_INTENT_WINDOW_MS) {
+            return firstHit(FIRST_HIT_MANUAL_MS, "ui");
         }
         /* 进程内时间戳优先；进程被回收过时靠落盘的墙钟值兜底，两处判断同一窗口。 */
         if (aliveRecently()) {
-            return FIRST_HIT_HOT_MS;
+            return firstHit(FIRST_HIT_KNOWN_MS, "hot");
         }
         try {
             Context app = sAppContext;
             if (app != null) {
-                long wall = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        .getLong(KEY_MANUAL_AT, 0L);
+                SharedPreferences p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                long wall = p.getLong(KEY_MANUAL_AT, 0L);
                 long delta = System.currentTimeMillis() - wall;
                 if (wall > 0L && delta >= 0L && delta < MANUAL_FAST_WINDOW_MS) {
-                    return FIRST_HIT_MANUAL_MS;
+                    return firstHit(FIRST_HIT_MANUAL_MS, "manual-disk");
+                }
+                if (everConnected(p)) {
+                    return firstHit(FIRST_HIT_KNOWN_MS, "warm");
                 }
             }
         } catch (Throwable ignored) {
-            /* 读不到就按自动连接处理，不影响启动 */
+            /* 读不到就按全新配对处理，不影响启动 */
         }
-        return FIRST_HIT_PASSIVE_MS;
+        return firstHit(FIRST_HIT_PASSIVE_MS, "cold");
+    }
+
+    /**
+     * 选档并写一行自证日志，然后原样返回延迟。
+     *
+     * <p>{@code c0.g} 在 {@code sAppContext} 为空时只能落到 Logcat，这正是我们要的：
+     * 选档发生在会话启动阶段，此时 Context 一般已经装好；万一没有，Logcat 也留痕。</p>
+     */
+    private static long firstHit(long ms, String tier) {
+        log(sAppContext, "first hit delay=" + ms + "ms tier=" + tier);
+        return ms;
+    }
+
+    /**
+     * 这台车机是否曾经真的连通过。
+     *
+     * <p>先看 {@link #KEY_EVER}。老版本没有这个键，所以再做一次迁移判定：
+     * {@code last_alive_at}（beta.17）、{@code last_connect_ms}（beta.10）、
+     * {@code last_manual_at} 任一有值，都说明用户确实和一台车机走通过流程 ——
+     * 否则升级到 beta.18 的第一次自动连接又会退回「全新配对」的 5 分钟档，
+     * 等于这次修复对老用户不生效。</p>
+     */
+    private static boolean everConnected(SharedPreferences p) {
+        if (p.getBoolean(KEY_EVER, false)) {
+            return true;
+        }
+        return p.getLong(KEY_ALIVE_AT, 0L) > 0L
+                || p.getLong(KEY_CONNECT_MS, 0L) > 0L
+                || p.getLong(KEY_MANUAL_AT, 0L) > 0L;
     }
 
     /**
@@ -968,7 +1050,15 @@ public final class AutoConnectMode {
             return;
         }
         try {
-            prefs(c).edit().putLong(KEY_ALIVE_AT, System.currentTimeMillis()).apply();
+            SharedPreferences.Editor e = prefs(c).edit()
+                    .putLong(KEY_ALIVE_AT, System.currentTimeMillis());
+            if (!sEverPersisted) {
+                /* 与存活打点同一次 apply()：多写一个布尔不增加任何 I/O，
+                   但它是「这台车机连通过」的永久证据，跨进程、不随 5 分钟窗口失效。 */
+                e.putBoolean(KEY_EVER, true);
+                sEverPersisted = true;
+            }
+            e.apply();
         } catch (Throwable ignored) {
             /* 落盘失败不影响进程内判断 */
         }
@@ -1093,9 +1183,13 @@ public final class AutoConnectMode {
 
     /* 手点：25 秒。不能再是 4 秒 —— 那个数字是「用户等不及」的妥协，
        不是数据。车机正常进来只要 5.8~12.6 秒，4 秒开拨正好互相踩。
-       也不能给 8 分钟：万一这台车机哪天不主动连了，手点后要干等 8 分钟。 */
+       也不能给 5 分钟：万一这台车机哪天不主动连了，手点后要干等 5 分钟。 */
     private static final long FIRST_HIT_MANUAL_MS = 25000L;
-    private static final long FIRST_HIT_PASSIVE_MS = 480000L;
+    /* 全新配对：5 分钟。原值 8 分钟有两个问题（1.0.4-beta.18）：
+       一是它和守护窗口 GUARD_WINDOW_MS（480 秒）完全相等，拨号刚发出去守护
+       就同时收手，等于「排了一次永远没人等的队」；二是对一台已经配好、只是
+       本次进程重启的车机来说毫无必要。5 分钟仍远大于车机冷启动实测的 58 秒。 */
+    private static final long FIRST_HIT_PASSIVE_MS = 300000L;
 
     /**
      * 挂上一个长窗口的后台守护：不依赖界面刷新，按
