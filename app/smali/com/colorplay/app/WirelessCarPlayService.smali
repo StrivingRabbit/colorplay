@@ -15462,6 +15462,15 @@
     .line 17
     sput-boolean v2, Lcom/colorplay/app/WirelessCarPlayService;->g1:Z
 
+    # ColorPlay 1.0.4-beta.19：会话结束时清「原生源已保留」标志 c0。
+    # 原实现只清 f1/g1/l1/h1 等，唯独漏了 c0 —— 它由 Z2() 置 true 后
+    # 从不清零（全文件唯一 iput 在 Z2，没有任何清零点）。后果：会话 A 结束后
+    # c0 恒 true，会话 B 走 RESUMING_NATIVE「保留」分支，但引擎已随 A 退出，
+    # 等 IDR 永远等不到 -> 视频 0 包 -> SocketTimeout -> 重连循环（用户看到的
+    # 「几个状态来回跳跃」）。清 c0 后 B 会走 READY_FOR_CARPLUS 重新拉起引擎。
+    # 与 beta.17 修 b0 是同一类「锁存标志不清零」问题。
+    iput-boolean v2, p0, Lcom/colorplay/app/WirelessCarPlayService;->c0:Z
+
     .line 18
     .line 19
     const/4 v0, 0x0

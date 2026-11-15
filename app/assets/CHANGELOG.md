@@ -16,7 +16,72 @@
 
 ---
 
-# ColorPlay 1.0.4-beta.18 更新日志
+# ColorPlay 1.0.4-beta.19 更新日志
+
+版本：1.0.4-beta.19（versionCode 1000419）
+更新日期：2026-11-15
+基线：**1.0.4-beta.18**（用户已装到手机，故新开版本号）
+性质：**针对 11-15 16:37 真机日志的修复**——「根本连不上，几个状态来回跳跃」。
+
+## 一、日志事实：连接能建立，但视频源不产数据，超时循环
+
+16:37 这份日志里有 5 个会话，其中 3 个完整走到底：
+
+| 时刻 | 结果 |
+|---|---|
+| 08:35:06 | `CARPLAY_MEDIA_READY`（连上了）→ 视频 0 包 → 25 秒 `SocketTimeout` |
+| 08:36:38 | `CARPLAY_MEDIA_READY` → 引擎拉起（`consumed by native open`）→ 日志截断 |
+| 08:37:02 | `CARPLAY_MEDIA_READY` → 视频 0 包 → 10 秒 `SocketTimeout` |
+| 08:37:18 | `CARPLAY_CONTROL_CONNECTING` → `BOOTSTRAP_WIFI_SELECTED_NETWORK_LOST`（WiFi 丢失）|
+
+关键结论：**蓝牙、MFi 挑战签名、WiFi 认证、CarPlay 控制通道（PAIR/VERIFY/MFI_AUTH）
+全都通了，能到 `CARPLAY_MEDIA_READY`。卡在「视频源不产数据」**——`encryption_ready=false`
++ `source_phase=BEFORE_ENCRYPTION_READY` + `video_packets=0`，随后超时断开、守护重连，
+循环往复。这就是「状态来回跳跃」的直接原因。**首击延迟修复是有效的**（日志里
+`CONNSEL_first hit delay=25000ms tier=ui` 正确），本轮不涉及它。
+
+## 二、根因：`c0`（原生源已保留）锁存标志从不清零
+
+`WirelessCarPlayService.c0` 表示「原生 Car+ 引擎源已保留，可复用」。全文件**只有
+一处**把它置 `true`（`Z2()`），**没有任何地方清回 `false`**——会话结束清理方法
+`e3()` 清了 `f1`/`g1`/`l1`/`h1` 等一串，唯独漏了它。
+
+后果链：
+
+1. 会话 A 启动时 `Z2()` 置 `c0=true`；
+2. 会话 A 结束（`e3()`），`c0` 没清；
+3. 会话 B 启动，看到 `c0=true`，走 `RESUMING_NATIVE`（「原生源保留」）分支，
+   **跳过重新拉起引擎**；
+4. 但引擎已随 A 退出（日志 `native_foreground_observed=false`），等 IDR 关键帧
+   永远等不到；
+5. 视频 0 包 → `SocketTimeout` → 重连循环。
+
+日志里的两处对照正是这个：
+
+- 08:36:38（第一次，`c0=false`）：走 `READY_FOR_CARPLUS` → 引擎真正拉起
+  （`consumed by native open`、`SOURCE_BACKEND_CAPABILITIES foreground=true`）；
+- 08:37:02（`c0=true`）：走 `RESUMING_NATIVE` → 引擎没拉起
+  （`native_foreground_observed=false`）→ 视频 0 包。
+
+这跟 beta.17 修的 `b0`（「已启动过会话」锁存标志）是**同一类问题**。
+
+## 三、修复
+
+会话结束清理方法 `e3()` 里，在清 `f1`/`g1` 之后补一行清 `c0=false`。这样每次会话
+结束后引擎源不再被误判为「可复用」，下一次会话走 `READY_FOR_CARPLUS` 重新拉起引擎。
+
+只加这一行，不动其它逻辑。`e3()` 是会话结束的统一入口（10 个调用点，含 `onDestroy`
+和所有超时/失败/用户停止路径），所以覆盖了日志里所有断开场景。
+
+## 四、仍未验证 / 需真机确认
+
+- 视频加密握手（车机发 `0x1006a`/`0x1006c`/`0x1006e` → `encryption_ready`）是否在
+  引擎重新拉起后恢复。日志里 `encryption_ready=false` 可能是 `c0` 误判的连锁反应
+  （引擎没拉起 → 视频源没就绪 → 车机不发加密命令），也可能有独立的车机侧因素。
+- 装机后重点看：会话结束→重连后，是否出现 `READY_FOR_CARPLUS`（而非
+  `RESUMING_NATIVE`），以及视频是否恢复。
+
+---
 
 版本：1.0.4-beta.18（versionCode 1000418）
 更新日期：2026-11-15
