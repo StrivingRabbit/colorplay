@@ -44,6 +44,12 @@
 
 .field private static volatile h1:Z
 
+# ColorPlay 1.0.4-beta.20：最近一次「恢复尝试」开始时刻（elapsedRealtime）。
+# 由 H2()（每次恢复尝试的入口）写入，供守护反射读取（R3()）。用途见
+# AutoConnectMode 里 GUARD_FORCE_RESTART_AGE_MS 的判据：服务「正在恢复」
+# 与「卡死不动」从外面只凭 f1/g1 无法区分，必须让服务自己暴露恢复活动。
+.field private static volatile recoveryActivityAt:J
+
 .field private static final i1:Lcom/colorplay/app/core/i5$c;
 
 .field private static final j1:Ljava/lang/Object;
@@ -3759,6 +3765,11 @@
     move-object/from16 v1, p1
 
     move-object/from16 v2, p2
+
+    # ColorPlay 1.0.4-beta.20：每次恢复尝试的入口打时间戳，供守护 R3() 读取。
+    invoke-static {}, Landroid/os/SystemClock;->elapsedRealtime()J
+    move-result-wide v14
+    sput-wide v14, Lcom/colorplay/app/WirelessCarPlayService;->recoveryActivityAt:J
 
     .line 1
     iget-object v3, v0, Lcom/colorplay/app/WirelessCarPlayService;->s:Ljava/lang/Object;
@@ -20594,6 +20605,17 @@
 
     .line 12
     return v0
+.end method
+
+# ColorPlay 1.0.4-beta.20：暴露最近一次恢复尝试的开始时刻给守护（反射读取）。
+# 0 表示「本次进程内还没有发生过恢复尝试」。守护据此判断服务是在「恢复中」
+# 还是「卡死」，避免 60 秒强制重启误伤正在进行的恢复（见 AutoConnectMode）。
+.method public static R3()J
+    .locals 2
+
+    sget-wide v0, Lcom/colorplay/app/WirelessCarPlayService;->recoveryActivityAt:J
+
+    return-wide v0
 .end method
 
 .method public static s2(Landroid/content/Context;)Ljava/lang/Boolean;

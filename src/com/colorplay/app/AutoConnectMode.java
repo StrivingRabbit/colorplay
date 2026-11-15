@@ -144,7 +144,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.19";
+    public static final String BUILD_REV = "1.0.4-beta.20";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
@@ -360,6 +360,11 @@ public final class AutoConnectMode {
     private static volatile Method sS1Method;
     private static volatile boolean sS1LookupDone;
     private static volatile long sS1RetryAt;
+
+    /** 反射缓存：{@code WirelessCarPlayService.R3()}（最近一次恢复尝试的 elapsedRealtime）。 */
+    private static volatile Method sR3Method;
+    private static volatile boolean sR3LookupDone;
+    private static volatile long sR3RetryAt;
 
     private AutoConnectMode() {
     }
@@ -1441,10 +1446,22 @@ public final class AutoConnectMode {
             /* 1.0.4-beta.17：服务活着 ≠ 在连。原生连接流程失败后服务不退出，
                L1() 会一直为真，{@link #start} 因此永远返回 skipped-running，
                守护只能 wait-up 到窗口结束 —— App 不在前台时，自动恢复就死在
-               这里，车机再回来也没人接。给一次强制重新发起的机会：距守护挂上
-               超过 {@link #GUARD_FORCE_RESTART_AGE_MS} 仍未就绪，说明上一轮
-               已经结束；发一次 START，服务侧会把「已启动过」的锁存值清掉重来。 */
-            if (ready == LINK_DOWN && age > GUARD_FORCE_RESTART_AGE_MS
+               这里，车机再回来也没人接。给一次强制重新发起的机会，发一次 START，
+               服务侧会把「已启动过」的锁存值清掉重来。
+
+               1.0.4-beta.20：判据从「距守护挂上的 age」改为「距最近一次恢复
+               尝试的时长」。旧判据在真机上误伤过正在进行的恢复：守护挂上时
+               会话还连着（reason=skipped-running），之后才断开进入恢复；等
+               age 越过 60 秒时，恢复的「端点发现」才刚开始 0.2 秒，被这次
+               强制重启掐断，车机随后退化到蓝牙不回字节，彻底连不上。而
+               「正在恢复」与「卡死不动」从外部只凭 f1/g1 无法区分（恢复中
+               两者都不变），必须读服务 R3() 暴露的「最近恢复尝试」时间戳：
+               有恢复活动（且发生在挂守护之后）就再等，只有长时间没有任何
+               恢复动作、且仍未就绪，才判定卡死、强制重启一次。 */
+            long rec = lastRecoveryAt();
+            long sinceRecovery = (rec > 0L && rec >= startAt)
+                    ? (now - rec) : Long.MAX_VALUE;
+            if (ready == LINK_DOWN && sinceRecovery > GUARD_FORCE_RESTART_AGE_MS
                     && !sGuardForcedRestart) {
                 boolean doIt = false;
                 synchronized (LOCK) {
@@ -1469,7 +1486,8 @@ public final class AutoConnectMode {
                     try {
                         c.startForegroundService(it);
                         noteStart("guard-forced");
-                        log(c, "guard forced restart age=" + age + "ms ready=false"
+                        log(c, "guard forced restart age=" + age + "ms"
+                                + " sinceRecovery=" + sinceRecovery + "ms ready=false"
                                 + " note=service-alive-but-not-ready");
                     } catch (Throwable t) {
                         log(c, "guard forced restart blocked: "
@@ -1586,6 +1604,41 @@ public final class AutoConnectMode {
             sS1RetryAt = now;
             sS1LookupDone = true;
             return LINK_UNKNOWN;
+        }
+    }
+
+    /**
+     * 服务最近一次「恢复尝试」的开始时刻（{@code WirelessCarPlayService.R3()}，
+     * elapsedRealtime 毫秒）。返回值 &lt;= 0 表示本次进程内还没发生过恢复尝试，
+     * 或反射失败（反射失败退避 {@link #LINK_RETRY_MS}，不缓存永久失败）。
+     *
+     * <p>为什么需要它：守护只用 f1（服务在跑）和 g1（就绪）判断是否要「强制重启」。
+     * 但「服务在跑、还没就绪」既可能是<b>正在恢复</b>（f1 全程为真、g1 全程为假），
+     * 也可能是 beta.17 那类<b>卡死不动</b>。两者从外部无法区分。让服务在每次恢复
+     * 尝试入口打一个时间戳，守护据此分辨「恢复中」与「卡死」，强制重启只针对后者。</p>
+     */
+    private static long lastRecoveryAt() {
+        long now = SystemClock.elapsedRealtime();
+        if (sR3LookupDone && sR3Method == null && now - sR3RetryAt < LINK_RETRY_MS) {
+            return -1L;
+        }
+        try {
+            Method m = sR3Method;
+            if (m == null) {
+                m = Class.forName(SERVICE_CLS).getMethod("R3");
+                sR3Method = m;
+                sR3LookupDone = true;
+            }
+            Object r = m.invoke(null);
+            if (!(r instanceof Long)) {
+                return -1L;
+            }
+            return (Long) r;
+        } catch (Throwable t) {
+            sR3Method = null;
+            sR3RetryAt = now;
+            sR3LookupDone = true;
+            return -1L;
         }
     }
 
