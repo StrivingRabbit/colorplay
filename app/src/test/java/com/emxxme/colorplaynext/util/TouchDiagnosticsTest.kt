@@ -24,6 +24,8 @@ class TouchDiagnosticsTest {
         TouchDiagnostics.iapTunnelOk = true
         TouchDiagnostics.carLifeTouchPortOk = true
         TouchDiagnostics.carLifeCanvas = "800x480"
+        TouchDiagnostics.eventRxCount = 5
+        TouchDiagnostics.eventRxTypes.add("hidSendReport")
         TouchDiagnostics.hidReportsSeen = 5
         TouchDiagnostics.contactsRouted = 5
         TouchDiagnostics.touchFramesWritten = 5
@@ -34,6 +36,8 @@ class TouchDiagnosticsTest {
         TouchDiagnostics.eventChannelOk = true
         TouchDiagnostics.hidDeviceCount = 3
         TouchDiagnostics.hidReportsSeen = 9
+        TouchDiagnostics.eventRxCount = 9
+        TouchDiagnostics.eventRxTypes.add("hidSendReport")
         TouchDiagnostics.carLifeTouchPortOk = true
         TouchDiagnostics.carLifeCanvas = "1280x720"
 
@@ -42,6 +46,8 @@ class TouchDiagnosticsTest {
         assertEquals(null, TouchDiagnostics.eventChannelOk)
         assertEquals(-1, TouchDiagnostics.hidDeviceCount)
         assertEquals(0, TouchDiagnostics.hidReportsSeen)
+        assertEquals(0, TouchDiagnostics.eventRxCount)
+        assertTrue(TouchDiagnostics.eventRxTypes.isEmpty())
         // 本机端口/画布与 CarPlay 会话生命周期独立，不能被 reset 谎报成「未判定」
         assertEquals(true, TouchDiagnostics.carLifeTouchPortOk)
         assertEquals("1280x720", TouchDiagnostics.carLifeCanvas)
@@ -103,11 +109,21 @@ class TouchDiagnosticsTest {
     }
 
     @Test
-    fun noHidReportsIsReportedWhenEverythingElseLooksUp() {
+    fun zeroEventRxIsReportedBeforeHidSilence() {
         allUp()
+        TouchDiagnostics.eventRxCount = 0
+        assertTrue(TouchDiagnostics.reason().contains("车机一条命令都没发"))
+    }
+
+    @Test
+    fun carSendsCommandsButNoHidReportIsDistinguished() {
+        allUp()
+        TouchDiagnostics.eventRxCount = 12
         TouchDiagnostics.hidReportsSeen = 0
         TouchDiagnostics.contactsRouted = 0
-        assertTrue(TouchDiagnostics.reason().contains("尚未收到任何车机 HID 报告"))
+        val reason = TouchDiagnostics.reason()
+        assertTrue(reason.contains("12 条命令"))
+        assertTrue(reason.contains("没有一条是 HID 报告"))
     }
 
     @Test
@@ -135,5 +151,7 @@ class TouchDiagnosticsTest {
         assertTrue(s.contains("eventChannel=✗"))
         assertTrue(s.contains("hidDevices=2"))
         assertTrue(s.contains("canvas=800x480"))
+        assertTrue(s.contains("rx=5"))
+        assertTrue(s.contains("hidSendReport"))
     }
 }

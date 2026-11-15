@@ -1301,10 +1301,12 @@ class MainActivity : AppCompatActivity() {
             clipboard.setPrimaryClip(ClipData.newPlainText("ColorPlay Next 日志", text))
             snack("已复制 ${text.length} 字符日志")
         }
+        // 0.1.4：短按默认「全部历史」。此前短按只导本次启动，排查时连点三次都只拿到刚重启
+        // 那几秒（真正的会话在上一个进程里），等于永远拿不到证据。文件本身有 2MB 上限，
+        // 不存在体积问题。长按退化为「仅本次启动」，留给需要干净现场的场景。
         findViewById<ImageView>(R.id.btnExportLog).setOnClickListener { exportLogFile() }
-        // 长按导全部历史：默认只导本次启动，历史日志量大时按需手动取
         findViewById<ImageView>(R.id.btnExportLog).setOnLongClickListener {
-            exportLogFile(LogExporter.Scope.ALL)
+            exportLogFile(LogExporter.Scope.CURRENT_SESSION)
             true
         }
 
@@ -2527,8 +2529,11 @@ class MainActivity : AppCompatActivity() {
     /**
      * 导出日志到「下载/ColorPlay Next/」并弹窗告知位置。
      */
-    private fun exportLogFile(scope: LogExporter.Scope = LogExporter.Scope.CURRENT_SESSION) {
+    private fun exportLogFile(scope: LogExporter.Scope = LogExporter.Scope.ALL) {
         snack(if (scope == LogExporter.Scope.ALL) "正在导出全部日志…" else "正在导出本次启动的日志…")
+        // 0.1.4：导出前补一条当前触摸链路快照。这样即使本轮会话早就跑完、进程也重建过，
+        // 导出文件末尾仍带着「此刻各段是什么状态 / 最后一次原因」，不必依赖会话中途打点。
+        SessionController.appendLog(TouchDiagnostics.summary("TOUCHDIAG(导出时): "))
         val fallback = SessionController.logText()
         Bg.run("export-log") {
             val result = LogExporter.export(applicationContext, fallback, scope)

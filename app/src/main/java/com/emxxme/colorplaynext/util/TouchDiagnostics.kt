@@ -51,6 +51,19 @@ object TouchDiagnostics {
     @Volatile
     var hidReportsSeen: Int = 0
 
+    /**
+     * 事件通道上收到车机命令的**总条数（任何 type）**。
+     *
+     * 这是比 HID 计数更靠前的硬指标：0 = 通道建了但车机一条都没发（车机没把本轮当
+     * 输入会话 / 输入没武装）；>0 而 [hidReportsSeen]==0 = 车机在说话，但没发 HID。
+     * 2026-11-15 的失败会话快照里事件通道 **0 条 RX**，正是靠这个区分出来的。
+     */
+    @Volatile
+    var eventRxCount: Int = 0
+
+    /** 车机发过的命令 type 集合（去重，仅诊断用）。 */
+    val eventRxTypes: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     /** 已交给 [com.emxxme.colorplaynext.input.TouchRouter] 的触点数。 */
     @Volatile
     var contactsRouted: Int = 0
@@ -75,6 +88,8 @@ object TouchDiagnostics {
         hidSetInputModeOk = 0
         iapTunnelOk = null
         hidReportsSeen = 0
+        eventRxCount = 0
+        eventRxTypes.clear()
         contactsRouted = 0
         touchFramesWritten = 0
     }
@@ -97,8 +112,10 @@ object TouchDiagnostics {
                 "本机 CarLife 9340 触控口未连通——触点无处回传"
             carLifeCanvas.isEmpty() ->
                 "车机画布尺寸未设置——触摸坐标被丢弃"
+            eventRxCount == 0 ->
+                "事件通道已连，但车机一条命令都没发——车机没把本轮当输入会话，或输入没被武装"
             hidReportsSeen == 0 ->
-                "尚未收到任何车机 HID 报告（车机未发 / 通道不通 / 走了未解析的 iAP2 通路）"
+                "车机发过 $eventRxCount 条命令，但没有一条是 HID 报告（触摸可能走了未解析的通路）"
             contactsRouted == 0 ->
                 "收到 $hidReportsSeen 条 HID 报告但解析不出触点（格式不匹配或被当作媒体键）"
             touchFramesWritten == 0 ->
@@ -110,12 +127,17 @@ object TouchDiagnostics {
     /** 首页状态行用的短文案。 */
     fun statusLine(): String = "触控：" + reason()
 
-    /** 落日志用的完整快照（一行，便于 grep `TOUCHDIAG:`）。 */
-    fun summary(): String =
-        "TOUCHDIAG: eventPort=$eventPort eventChannel=${bool(eventChannelOk)} " +
+    /**
+     * 落日志用的完整快照（一行，便于 grep `TOUCHDIAG`）。
+     *
+     * @param prefix 前缀；会话中途可传 `TOUCHDIAG(阶段): ` 区分两条快照
+     */
+    fun summary(prefix: String = "TOUCHDIAG: "): String =
+        prefix + "eventPort=$eventPort eventChannel=${bool(eventChannelOk)} " +
             "hidDevices=$hidDeviceCount hidSetInputMode=$hidSetInputModeOk/$hidSetInputModeSent " +
             "iapTunnel=${bool(iapTunnelOk)} 9340=${bool(carLifeTouchPortOk)} " +
             "canvas=${carLifeCanvas.ifEmpty { "未设置" }} " +
+            "rx=$eventRxCount/types=${eventRxTypes.take(6).joinToString(",").ifEmpty { "-" }} " +
             "HID=$hidReportsSeen contacts=$contactsRouted written=$touchFramesWritten → ${reason()}"
 
     private fun bool(v: Boolean?): String =

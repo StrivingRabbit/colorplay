@@ -5033,6 +5033,8 @@ object SessionController {
                                     carEventCount++
                                     carEventTypes.add(type)
                                     lastCarEventAtUptime = android.os.SystemClock.uptimeMillis()
+                                    TouchDiagnostics.eventRxCount++
+                                    TouchDiagnostics.eventRxTypes.add(type)
                                 }
                                 when (command["type"]) {
                                     "hidSendReport" -> {
@@ -5270,7 +5272,11 @@ object SessionController {
                                         "（视频与音频仍可继续）",
                                 )
                             }
-                            // 资源声明（must）：真车对未声明资源的屏幕流 SETUP 直接 400
+                            // 0.1.4：事件通道与 HID 声明一旦有结论就先落一条快照。
+                            // 此前只在 iAP 隧道之后打完整快照——隧道阻塞/失败或用户提前导出时，
+                            // 关键诊断会整条缺失（2026-11-15 那份日志就是一条 TOUCHDIAG 都没有）。
+                            appendLog(TouchDiagnostics.summary("TOUCHDIAG(事件通道后): "))
+                            // 资源声明（must）：真车对未声明资源屏幕流 SETUP 直接 400
                             client.assertModes()
                             // HID 输入模式武装：/info hidDevices（奥迪字符串 "0"/"1"，触摸="1"）。
                             // display features=0x08（高保真触摸）已声明，缺这步车机不发 hidSendReport。
