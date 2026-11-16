@@ -144,7 +144,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.20";
+    public static final String BUILD_REV = "1.0.4-beta.21";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
@@ -153,7 +153,7 @@ public final class AutoConnectMode {
      * MFi 挑战签名兼容），版本号相同，靠这一位区分手机里装的是哪一份。
      * beta.16 起每版都显式带 tag，首个构建为 {@code r1}。</p>
      */
-    public static final String BUILD_TAG = "r1";
+    public static final String BUILD_TAG = "";
 
     private static final String TAG = "AutoConnectMode";
 
@@ -1455,14 +1455,21 @@ public final class AutoConnectMode {
                age 越过 60 秒时，恢复的「端点发现」才刚开始 0.2 秒，被这次
                强制重启掐断，车机随后退化到蓝牙不回字节，彻底连不上。而
                「正在恢复」与「卡死不动」从外部只凭 f1/g1 无法区分（恢复中
-               两者都不变），必须读服务 R3() 暴露的「最近恢复尝试」时间戳：
-               有恢复活动（且发生在挂守护之后）就再等，只有长时间没有任何
-               恢复动作、且仍未就绪，才判定卡死、强制重启一次。 */
+               两者都不变），必须读服务 R3() 暴露的「最近恢复尝试」时间戳。
+
+               1.0.4-beta.21：修两个叠加 bug。① 无恢复记录（rec<=0）或恢复
+               发生在挂守护之前（rec<startAt）时，之前被映射成 Long.MAX_VALUE，
+               让「距最近恢复」恒越过 60s 阈值 —— 守护一挂上、哪怕才 2 秒就
+               立即强制重启；正解是按「距守护挂上」(now-startAt) 计时，先给足
+               60 秒观察。② 判据漏了 {@link #aliveRecently()}：健康会话里
+               {@code s1()=f1&&g1} 因 c0 锁存而恒假，ready 恒为 LINK_DOWN，
+               但音频流每 20 秒打一次存活点（AudioRescue.onFlow→noteAlive），
+               aliveRecently() 为真才是「活着」的硬证据，绝不能当成卡死。 */
             long rec = lastRecoveryAt();
             long sinceRecovery = (rec > 0L && rec >= startAt)
-                    ? (now - rec) : Long.MAX_VALUE;
+                    ? (now - rec) : (now - startAt);
             if (ready == LINK_DOWN && sinceRecovery > GUARD_FORCE_RESTART_AGE_MS
-                    && !sGuardForcedRestart) {
+                    && !aliveRecently() && !sGuardForcedRestart) {
                 boolean doIt = false;
                 synchronized (LOCK) {
                     if (sGuardOn && !sGuardForcedRestart) {
