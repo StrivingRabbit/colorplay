@@ -1911,6 +1911,12 @@ class AirPlayClient(
                         ),
                 ),
             )
+        // 0.1.5：请求体也留痕。此前只有一句 `streams=null`，分不清是「车机明确拒绝」
+        // 「字段名不同」还是「解析器不认」——这三种的修法完全不同。
+        log(
+            "TUNNEL: SETUP 请求体 ${body.size}B type=130 clientTypeUUID=$IAP_DATASTREAM_UUID seed=$seed hex=" +
+                body.take(160).joinToString(" ") { "%02x".format(it) },
+        )
         val (statusLine, responseBody) =
             try {
                 request("SETUP", "/", body, contentType = "application/x-apple-binary-plist")
@@ -1928,14 +1934,20 @@ class AirPlayClient(
             } catch (_: IllegalArgumentException) {
                 null
             } ?: run {
-                log("TUNNEL: SETUP 应答解析失败")
+                log(
+                    "TUNNEL: SETUP 应答解析失败 body=${responseBody.size}B hex=" +
+                        responseBody.take(200).joinToString(" ") { "%02x".format(it) },
+                )
                 return null
             }
         val streams = root["streams"] as? List<*>
         val stream = streams?.firstOrNull() as? Map<*, *>
         val dataPort = ((stream?.get("dataPort") as? Long) ?: 0L).toInt() and 0xFFFF
         if (dataPort == 0) {
-            log("TUNNEL: SETUP 应答无 dataPort（streams=$streams）")
+            log(
+                "TUNNEL: SETUP 应答无 dataPort——status=[$statusLine] body=${responseBody.size}B " +
+                    "root=$root hex=" + responseBody.take(200).joinToString(" ") { "%02x".format(it) },
+            )
             return null
         }
         val key =

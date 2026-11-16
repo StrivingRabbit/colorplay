@@ -28,12 +28,17 @@ object TouchDiagnostics {
     @Volatile
     var hidDeviceCount: Int = -1
 
-    /** `hidSetInputMode` 已发 / 成功条数。 */
+    /** `hidSetInputMode` 已发 / 成功的**设备数**（每个设备算一次，不是条数）。 */
     @Volatile
     var hidSetInputModeSent: Int = 0
 
+    /** `mode=0` 发送成功的设备数。 */
     @Volatile
     var hidSetInputModeOk: Int = 0
+
+    /** `mode=1` 发送成功的设备数（0.1.5 起对每个设备额外发一次 1 做 A/B 对照）。 */
+    @Volatile
+    var hidSetInputModeMode1Ok: Int = 0
 
     /** iAP 隧道（type-130）是否建立。null = 未判定。 */
     @Volatile
@@ -86,6 +91,7 @@ object TouchDiagnostics {
         hidDeviceCount = -1
         hidSetInputModeSent = 0
         hidSetInputModeOk = 0
+        hidSetInputModeMode1Ok = 0
         iapTunnelOk = null
         hidReportsSeen = 0
         eventRxCount = 0
@@ -135,6 +141,7 @@ object TouchDiagnostics {
     fun summary(prefix: String = "TOUCHDIAG: "): String =
         prefix + "eventPort=$eventPort eventChannel=${bool(eventChannelOk)} " +
             "hidDevices=$hidDeviceCount hidSetInputMode=$hidSetInputModeOk/$hidSetInputModeSent " +
+            "mode1=$hidSetInputModeMode1Ok/$hidSetInputModeSent " +
             "iapTunnel=${bool(iapTunnelOk)} 9340=${bool(carLifeTouchPortOk)} " +
             "canvas=${carLifeCanvas.ifEmpty { "未设置" }} " +
             "rx=$eventRxCount/types=${eventRxTypes.take(6).joinToString(",").ifEmpty { "-" }} " +

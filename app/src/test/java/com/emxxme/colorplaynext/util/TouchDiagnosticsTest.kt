@@ -21,6 +21,7 @@ class TouchDiagnosticsTest {
         TouchDiagnostics.hidDeviceCount = 2
         TouchDiagnostics.hidSetInputModeSent = 2
         TouchDiagnostics.hidSetInputModeOk = 2
+        TouchDiagnostics.hidSetInputModeMode1Ok = 2
         TouchDiagnostics.iapTunnelOk = true
         TouchDiagnostics.carLifeTouchPortOk = true
         TouchDiagnostics.carLifeCanvas = "800x480"
@@ -38,6 +39,7 @@ class TouchDiagnosticsTest {
         TouchDiagnostics.hidReportsSeen = 9
         TouchDiagnostics.eventRxCount = 9
         TouchDiagnostics.eventRxTypes.add("hidSendReport")
+        TouchDiagnostics.hidSetInputModeMode1Ok = 4
         TouchDiagnostics.carLifeTouchPortOk = true
         TouchDiagnostics.carLifeCanvas = "1280x720"
 
@@ -48,6 +50,7 @@ class TouchDiagnosticsTest {
         assertEquals(0, TouchDiagnostics.hidReportsSeen)
         assertEquals(0, TouchDiagnostics.eventRxCount)
         assertTrue(TouchDiagnostics.eventRxTypes.isEmpty())
+        assertEquals(0, TouchDiagnostics.hidSetInputModeMode1Ok)
         // 本机端口/画布与 CarPlay 会话生命周期独立，不能被 reset 谎报成「未判定」
         assertEquals(true, TouchDiagnostics.carLifeTouchPortOk)
         assertEquals("1280x720", TouchDiagnostics.carLifeCanvas)
@@ -153,5 +156,6 @@ class TouchDiagnosticsTest {
         assertTrue(s.contains("canvas=800x480"))
         assertTrue(s.contains("rx=5"))
         assertTrue(s.contains("hidSendReport"))
+        assertTrue(s.contains("mode1=2/2"))
     }
 }

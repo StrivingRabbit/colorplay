@@ -21,18 +21,18 @@
 | 项 | 值 |
 | --- | --- |
 | 应用名 / 包名 | `ColorPlay Next` / `com.emxxme.colorplaynext` |
-| 版本 | `0.1.4` / versionCode `104`（0.x = 实验阶段；0.1.3 用户已装机，按规范 +1） |
+| 版本 | `0.1.5` / versionCode `105`（0.x = 实验阶段；0.1.4 用户已装机，按规范 +1） |
 | 代码基线 | 上游 CarPToCarL `1.2.38` |
 | 画面 / 音频来源 | 本地劫持 CarLife 引擎（v3 起默认开启、唯一来源），优先 ColorPlay `com.oplus.ocar` |
 | 引擎自动拉起 | 0.1.1 新增，0.1.2 重写：7240 不通**且界面在前台**时按 0/3/6/12/20/30s 退避拉起；预算收敛在 `util/LaunchBudget.kt`（单轮 6 次、本代 10 次、前台新意图最多 3 次、未发出则退额度）；点「连接车机」/「立即拉起引擎」有独立前台入口；日志前缀 `CARLIFE_LAUNCH:` |
-| 触摸链路诊断 | 0.1.3 新增、0.1.4 补强 `util/TouchDiagnostics.kt`：事件通道 / `/info hidDevices` / `hidSetInputMode` / **事件通道 RX 命令数与 type 集合** / iAP2 0x6802 / 9340 触控口 / 画布 / HID 报告计数集中汇总；结论常驻首页状态行，`TOUCHDIAG(事件通道后)` 与 `TOUCHDIAG` 两条落日志，导出时再补一条。**只是取证，不代表触摸已修好** |
+| 触摸链路诊断 | 0.1.3 新增、0.1.4 补强、0.1.5 加 A/B：事件通道 / `/info hidDevices` / `hidSetInputMode`（**mode 0 与 1 各发一次**）/ **事件通道 RX 命令数与 type 集合** / iAP2 0x6802 / 9340 触控口 / 画布 / HID 计数集中汇总；结论常驻首页状态行，`TOUCHDIAG(事件通道后)` 与 `TOUCHDIAG` 两条落日志，导出时再补一条。**只是取证 + 对照实验，不代表触摸已修好** |
 | 日志导出 | 0.1.4 起**短按默认导「全部历史」**（此前短按只导本次启动，排查时连点三次都只拿到刚重启那几秒）；长按退化为「仅本次启动」 |
 | 启动图标 | 0.1.1 起使用 ColorPlay 的 `ic_launcher*`（五档 PNG + adaptive XML） |
 | 引擎识别 | `util/CarLifeEngine.kt` + `CARLIFE_ENGINE: detected=` 日志；四个候选包名（含 `com.baidu.carlife.oppo`）已声明进 `<queries>` |
 | 签名 | 独立证书 `CN=colorPlay-next`（**后续更新不可换证书**），keystore 不入库 |
 | 构建 | JDK 17 + Gradle 8.13 + AGP 8.7.3；本机依赖已缓存时 `--offline` 即可，首次拉依赖才需 JVM 代理参数，见第六节 |
-| 交付 | 仓库外的《ColorPlay Next-0.1.4 版本说明.md》与同名 APK（历史包保留不追溯改名）；**本分支不提供上游 APK 下载** |
-| 验证状态 | 0.1.0 已装机、CarPlay 协议连上盒子但**黑屏**；0.1.1 已装机；0.1.2 r2 已装机、真机确认「画面会动、有声音、**触摸没反应**」；0.1.3 已装机、问题复现，且**导出仍是「仅本次启动」，三次都没拿到现场**（本次启动只 2 秒、零 `TOUCHDIAG`）；0.1.4 修掉导出默认值 + 补事件通道 RX 硬指标，编译 / 单测 / 验签 / badging / 合规通过，**触摸仍未验证可用** |
+| 交付 | 仓库外的《ColorPlay Next-0.1.5 版本说明.md》与同名 APK（历史包保留不追溯改名）；**本分支不提供上游 APK 下载** |
+| 验证状态 | 0.1.0 已装机但**黑屏**；0.1.1/0.1.2 r2 已装机、真机确认「画面会动、有声音、**触摸没反应**」；0.1.3 已装机、问题复现；0.1.4 已装机、**「导出全部」终于拿到现场**：三次会话一致 = `eventChannel=✓` / `hidDevices=4`（含 Digitizer 触摸屏）/ `hidSetInputMode=4/4 ok` / **`iapTunnel=✗`（车机 SETUP 回 `streams=null`）** / **事件通道 `rx=0`（车机一条命令都不发）**；0.1.5 做 `hidInputMode` 0/1 对照 + iAP 隧道原文留痕，编译 / 716 单测 / 验签 / badging / 合规通过，**触摸仍未验证可用** |
 
 > ⚠️ **0.1.1 → 0.1.2 升级须知（行为变更，务必先读）**：引擎自动拉起**只在 App 界面前台生效**。
 > Android 12+ 会静默拦截后台 `startActivity`（不抛异常、正常返回，Activity 却永远不出现），

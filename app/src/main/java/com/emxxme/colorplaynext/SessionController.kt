@@ -5289,10 +5289,25 @@ object SessionController {
                                         "hidSetInputMode，车机通常也不会发 hidSendReport（画面/音频仍可正常）",
                                 )
                             }
+                            // 0.1.5 A/B 对照（实验，不是修复）：
+                            // 真车三次会话都是「事件通道 ✓ / hidDevices=4 / hidSetInputMode 4/4 ok，
+                            // 但车机 rx=0 一条命令都不发」。整条链路里唯一还能被我们主动关掉的
+                            // 就是 hidInputMode 这个值——若 0 表示「不接收该设备输入」，等于我们
+                            // 亲口让车机别发触摸。这里对每个设备**先 0 后 1** 各发一次，
+                            // 后果只看一件事：车机是否开始发 hidSendReport（TOUCHDIAG 的 rx/HID 是否 >0）。
+                            if (hidUuids.isNotEmpty()) {
+                                appendLog(
+                                    "AIRPLAY: hidSetInputMode A/B 实验——对 ${hidUuids.size} 个 HID 设备" +
+                                        "各发 mode=0 与 mode=1，观察车机是否开始下发触摸（判据：TOUCHDIAG 的 rx>0 / HID>0）",
+                                )
+                            }
                             hidUuids.forEach { uuid ->
                                 TouchDiagnostics.hidSetInputModeSent++
                                 if (client.sendHidSetInputMode(uuid, mode = 0)) {
                                     TouchDiagnostics.hidSetInputModeOk++
+                                }
+                                if (client.sendHidSetInputMode(uuid, mode = 1)) {
+                                    TouchDiagnostics.hidSetInputModeMode1Ok++
                                 }
                             }
                             val screen = client.runScreenStream(sessionKey, setup.displayUuid)
