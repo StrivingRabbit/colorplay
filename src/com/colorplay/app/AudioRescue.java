@@ -267,6 +267,20 @@ public final class AudioRescue {
         if (line.charAt(0) == 'N') {
             onNativeProgress(line);
         }
+        /* 1.0.4-beta.22：视频流也算「会话活着」的硬证据。
+           11-17 PMM110 日志里会话推了 4.5 分钟视频（108 条 VIDEO_FLOW，
+           sent_fps 非零）、零条 AUDIO_FLOW（用户没放音乐 / 音频流未起），
+           noteAlive 原本只挂在 AudioRescue.onFlow 上 → 存活打点停在连接初期，
+           5 分钟窗口过期后 aliveRecently() 变假，守护把健康会话当卡死强制重启，
+           这就是「开着车连上后自己断」。视频在推 = 会话必然活着，补同一个打点。
+           只在 sent_fps_x100>0 时打，排除 0 帧的空窗口；noteAlive 内部 20s 节流，
+           这里每 5 秒一行也不会增加 I/O。 */
+        if (line.startsWith("VIDEO_FLOW ")) {
+            long sentFps = readLong(line, "sent_fps_x100=");
+            if (sentFps > 0L) {
+                AutoConnectMode.noteAlive(appCtx != null ? appCtx : ctx);
+            }
+        }
         String queued = pollOutbox();
         if (queued != null) {
             return queued;

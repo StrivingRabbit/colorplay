@@ -46,7 +46,7 @@
 
 # ColorPlay 1.0.4-beta.20：最近一次「恢复尝试」开始时刻（elapsedRealtime）。
 # 由 H2()（每次恢复尝试的入口）写入，供守护反射读取（R3()）。用途见
-# AutoConnectMode 里 GUARD_FORCE_RESTART_AGE_MS 的判据：服务「正在恢复」
+# AutoConnectMode 里 GUARD_RECOVERY_QUIET_MS 的判据：服务「正在恢复」
 # 与「卡死不动」从外面只凭 f1/g1 无法区分，必须让服务自己暴露恢复活动。
 .field private static volatile recoveryActivityAt:J
 

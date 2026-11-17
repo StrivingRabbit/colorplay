@@ -144,7 +144,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.21";
+    public static final String BUILD_REV = "1.0.4-beta.22";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
@@ -268,13 +268,30 @@ public final class AutoConnectMode {
        配合退避表，6 次 ≈ 90 秒（2+4+8+16+30+30），足够宽松。 */
     private static final int GUARD_MAX_BLIND_TRIES = 6;
 
-    /* 「服务活着但没就绪」多久之后允许守护强制重新发起一次连接（1.0.4-beta.17）。
-       原生连接流程失败后服务不会自己退出，{@link #start} 又会因为 L1() 为真返回
-       skipped-running，于是守护只能一直 wait-up 到 8 分钟窗口结束 ——
-       App 在后台时，自动恢复就死在这里。
-       60 秒 > q0 的 4 轮 page 超时（约 31 秒），短于它会把正在建立的会话打断；
-       一个守护窗口最多强制一次，避免反复打断。 */
-    private static final long GUARD_FORCE_RESTART_AGE_MS = 60000L;
+    /* 「服务活着但没就绪、且不在恢复中」多久之后允许守护强制重新发起一次连接。
+       沿革（旧常量 GUARD_FORCE_RESTART_AGE_MS 已于 beta.22 删除）：
+       - beta.17：60 秒。原生流程失败后服务不退出、{@link #start} 因 L1() 为真返回
+         skipped-running，守护只能 wait-up 到窗口结束 —— 后台自动恢复死在这里。
+         一个守护窗口最多强启一次，避免反复打断。
+       - beta.20：判据从「距挂上 age」改为读服务 R3() 的「距最近恢复尝试」。
+       - beta.21：无恢复记录时回退到 age（原来用 Long.MAX_VALUE 导致刚挂上就强启）；
+         并加 aliveRecently() 存活保护，健康会话不再被当卡死。
+       - beta.22：11-17 真机实测原厂恢复周期 91~99 秒，60 秒阈值会落在两次恢复
+         之间误判成卡死、掐断恢复链 → 延长到 150 秒（≈1.5 周期留余量）。
+
+       与另两个窗口的关系：本值是「强启」门槛；aliveRecently() 的
+       {@link #HOT_RECOVERY_WINDOW_MS}（300 秒）是存活保护；{@link #GUARD_WINDOW_MS}
+       （480 秒）是守护总寿命。真卡死时强启在 150~300 秒触发，仍在窗口内。
+       注意与 Dashboard 的 {@link #RECOVERY_QUIET_MS}（180 秒，用户主动断开后
+       车机冷启动静默期）是两件不同的事，不可复用。 */
+    private static final long GUARD_RECOVERY_QUIET_MS = 150000L;
+
+    /* 恢复打点可以略早于守护挂上：skipped-running 挂上时服务已经在恢复中，
+       152409 日志里 2/3 打点(07:22:11.007) 比守护挂上(07:22:11.303) 早 296ms。
+       这类「刚打过、守护才挂上」的活动要算数，否则 sinceRecovery 会退回 age、
+       在恢复中途误强启（beta.20 的故障）。取 5 秒 > 一个 tick(4s)，覆盖这种
+       相邻情形；又远小于恢复周期(91s)，不会把上次会话的陈旧打点误当本次活动。 */
+    private static final long GUARD_RECOVERY_LOOKBACK_MS = 5000L;
     private static boolean sGuardForcedRestart;
 
     /* ---- 冻结补偿（resumeAfterFreeze）的两条限制 ----
@@ -1032,10 +1049,13 @@ public final class AutoConnectMode {
     /**
      * 会话确认活着时打点，供 {@link #firstHitDelayMs()} 判断「这是热恢复还是冷启动」。
      *
-     * <p>调用点有三处，覆盖三条互不依赖的存活证据：</p>
+     * <p>调用点有四处，覆盖互不依赖的存活证据：</p>
      * <ul>
      *   <li>{@code AudioRescue.onFlow}：{@code sent_packets_total} 在增长 ——
-     *       最硬的证据，说明真的在出画面/声音；</li>
+     *       最硬的证据，说明真的在出声；</li>
+     *   <li>{@code AudioRescue.onLog} 的 {@code VIDEO_FLOW}（beta.22 补）：
+     *       {@code sent_fps_x100>0}，说明真的在出画面。补这一处是因为 11-17 PMM110
+     *       日志里会话只推视频、零条 AUDIO_FLOW，仅靠音频打点会让存活窗口过期；</li>
      *   <li>{@code guardTick} 的 {@code ready == LINK_UP} 分支；</li>
      *   <li>{@code cancelGuard("connected")} —— 守护连上就收手，这一枪必须补，
      *       否则「连上后守护退出、之后再没有打点」。</li>
@@ -1463,12 +1483,22 @@ public final class AutoConnectMode {
                立即强制重启；正解是按「距守护挂上」(now-startAt) 计时，先给足
                60 秒观察。② 判据漏了 {@link #aliveRecently()}：健康会话里
                {@code s1()=f1&&g1} 因 c0 锁存而恒假，ready 恒为 LINK_DOWN，
-               但音频流每 20 秒打一次存活点（AudioRescue.onFlow→noteAlive），
-               aliveRecently() 为真才是「活着」的硬证据，绝不能当成卡死。 */
+               但流在推时每 20 秒打一次存活点（AudioRescue → noteAlive），
+               aliveRecently() 为真才是「活着」的硬证据，绝不能当成卡死。
+               beta.21 当时只有 AUDIO_FLOW 一个来源，只推视频的会话仍会漏；
+               beta.22 补上 VIDEO_FLOW 后才覆盖完整。
+
+               1.0.4-beta.22：① 60 秒阈值短于原厂恢复周期（约 91~99 秒），会在
+               两次恢复尝试之间误判成卡死、掐断恢复链 → 改用 150 秒。② 恢复打点
+               允许比守护挂上早 {@link #GUARD_RECOVERY_LOOKBACK_MS}（5 秒）：
+               skipped-running 挂上时服务已在恢复中，152409 日志里打点比挂上早
+               296ms，这点回溯让它仍算有效活动；但更早的陈旧打点（上次会话遗留）
+               仍按「无本次恢复」回退到 age，避免 beta.20 那种刚挂上就强启的回归。 */
             long rec = lastRecoveryAt();
-            long sinceRecovery = (rec > 0L && rec >= startAt)
+            long sinceRecovery = (rec > 0L && rec <= now
+                    && rec >= startAt - GUARD_RECOVERY_LOOKBACK_MS)
                     ? (now - rec) : (now - startAt);
-            if (ready == LINK_DOWN && sinceRecovery > GUARD_FORCE_RESTART_AGE_MS
+            if (ready == LINK_DOWN && sinceRecovery > GUARD_RECOVERY_QUIET_MS
                     && !aliveRecently() && !sGuardForcedRestart) {
                 boolean doIt = false;
                 synchronized (LOCK) {
