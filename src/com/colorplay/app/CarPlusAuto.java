@@ -79,7 +79,9 @@ public final class CarPlusAuto {
     private static boolean sWant;
     /** 意图产生时刻，用 {@code elapsedRealtime()} 计，墙钟回拨不影响有效期。 */
     private static long sWantAt;
-    /** {@code g} 是不是本类置的：只有自己置的才允许在过期时回收。 */
+    /** {@code g} 是不是本类置的：只有自己置的才允许在过期时回收。
+     *  跨 Activity 实例与跨意图周期延续，只在消费 / 放弃 / 让位时清，
+     *  stale-restart 不重置它（否则旧 arm 置的 g 会被新意图误判成 native 置的）。 */
     private static boolean sOwned;
     /** 当前实例上已补 arm 的次数。 */
     private static int sArmCount;
@@ -173,25 +175,41 @@ public final class CarPlusAuto {
     public static void markPending(Context c, String reason) {
         boolean vetoed;
         boolean fresh = false;
+        boolean stale = false;
+        long staleAge = 0L;
         synchronized (LOCK) {
             long now = SystemClock.elapsedRealtime();
             vetoed = sVetoAt != 0L && now - sVetoAt < VETO_MS;
             if (!vetoed) {
                 /* 「新意图」才重算补 arm 额度：守护每 4 秒重发一次 START 都会走到
                    这里，若每次都把 sArmCount 归零，MAX_ARM_PER_ACTIVITY
-                   这条护栏等于不存在。沿用旧意图时保留计数。
+                   这条护栏等于不存在。沿用「未过期的旧意图」（refresh）时保留计数。
                    sOwned 也不重置：上一轮 arm 置的 g 若还在，那它仍然是「我们的」，
                    下一次 arm 不能把它误判成「用户点车机置的」而丢掉新意图。 */
-                fresh = !sWant;
+                /* 1.0.4-beta.23：残留意图。上一次连接若从未被消费 / 清理（后台
+                   自动连接失败、App 一直没打开，onLaunched/onAborted/arm 都没跑），
+                   sWant 会一直为 true、sWantAt 停在旧时刻。之后每一次 markPending
+                   都因此走 refresh、不刷新 sWantAt —— 等这次真连上、tick 里的 arm
+                   再判过期时，age 早已越过 TTL，意图被当「过期」回收，CarPlus 就
+                   不拉了（11-18 日志 `expired after 12921321ms`，约 3.6 小时）。
+                   所以：已经逻辑过期（age 越过 TTL）的意图视同新意图，重新计时、
+                   重置补 arm 额度。它不同于 refresh 的「续期」——refresh 续的是
+                   还活着的意图；这里刷新的是早已死掉的旧意图，等于把这一次连接
+                   当作新意图。 */
+                stale = sWant && (now - sWantAt > PENDING_TTL_MS);
+                if (stale) {
+                    /* 定格旧意图残留了多久，供锁外日志打印；随后 sWantAt 会被重置。 */
+                    staleAge = now - sWantAt;
+                }
+                fresh = !sWant || stale;
                 sWant = true;
                 if (fresh) {
-                    /* 意图产生时刻只在「新意图」时记。守护每 4~30 秒补发一次
-                       START 都会走到这里，若每次都刷新 sWantAt，PENDING_TTL_MS
-                       （10 分钟）就被无限续期 —— 守护 8 分钟收手之后，用户隔
-                       很久再打开 App 仍会被突然弹进 Car+，正是类注释里
-                       「他可能只是想改设置」要避免的场景。
-                       模拟器日志已经证实这个续期确实在发生：
-                       mark reason=guard-1/2/3/4 (refresh) 每轮都来一次。 */
+                    /* sWantAt 只在 fresh（新意图或 stale-restart）时记。守护每
+                       4~30 秒补发一次 START 都会走到这里，若每次都刷新 sWantAt，
+                       PENDING_TTL_MS（10 分钟）就被无限续期 —— 守护 8 分钟收手
+                       之后，用户隔很久再打开 App 仍会被突然弹进 Car+，正是类注释
+                       里「他可能只是想改设置」要避免的场景。模拟器日志已证实这个
+                       续期在发生：mark reason=guard-1/2/3/4 (refresh) 每轮都来。 */
                     sWantAt = now;
                     sArmCount = 0;
                     sArmInstance = NO_INSTANCE;
@@ -201,7 +219,10 @@ public final class CarPlusAuto {
         if (vetoed) {
             log(c, "mark vetoed (user just disconnected) reason=" + reason);
         } else {
-            log(c, "mark reason=" + reason + (fresh ? "" : " (refresh)"));
+            log(c, "mark reason=" + reason
+                    + (fresh
+                        ? (stale ? " (stale-restart age=" + staleAge + "ms)" : "")
+                        : " (refresh)"));
         }
     }
 

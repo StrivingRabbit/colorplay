@@ -16,6 +16,48 @@
 
 ---
 
+# ColorPlay 1.0.4-beta.23 更新日志
+
+版本：1.0.4-beta.23（versionCode 1000423）
+更新日期：2026-11-18
+基线：**1.0.4-beta.22**（用户已装到手机，故新开版本号）
+性质：**针对 11-18 真机日志的修复**——「连接成功但 Car+ 投影拉不起来」。
+经两轮 review，历次已完善功能（b0/c0 锁存清零、自动恢复、首击三档、音频管线救援、MFi、用户断开静默期、守护强启、视频流存活打点）均核对未破坏。
+
+## 一、根因：自动拉起 Car+ 的意图被「过期」误杀
+
+真机日志（PMM110）显示，这次连接其实**成功了**（`CARPLAY_MEDIA_READY` 06:27:30，MFi 握手、视频/音频通道都正常建立），但 Car+ 投影界面没有自动弹出。关键三行：
+
+1. `06:26:59 CARPLUS_AUTO mark reason=guard-1 (refresh)` —— 发起连接时，`markPending` 走了 **refresh** 分支，说明「自动拉起」的意图 `sWant` 早已残留（`true`）；
+2. `06:27:12 CARPLUS_AUTO expired after 12921321ms` —— 用户打开 App 后，`tick → arm` 发现这个意图 `age≈3.6 小时`，远超 10 分钟有效期，判定「过期」回收；
+3. `06:27:31 CARPLUS_AUTO state ready=true … want=false owned=false` —— 会话已就绪，但意图已被回收（`want=false`），Car+ 不拉。
+
+**根因**：`CarPlusAuto` 的意图 `sWant` 上一次后台自动连接**失败**（bootstrap 超时）后，没有任何路径清理它（`onLaunched`/`onAborted`/`onNativeArm` 都依赖用户在 App 里操作，`arm` 的过期检查依赖 App 在前台）。于是 `sWant` 一直挂着、`sWantAt` 停在旧时刻。之后每次 `markPending` 都因此走 refresh、**不刷新 `sWantAt`**——等这次真连上，`age` 早已越过 TTL，意图被当「过期」回收，Car+ 拉不起来。
+
+## 二、修复：已逻辑过期的意图视同新意图
+
+只改 `CarPlusAuto.markPending()` 一处：
+
+```java
+stale = sWant && (now - sWantAt > PENDING_TTL_MS);  // 已越过 10 分钟有效期
+fresh = !sWant || stale;                            // 原来只有 !sWant
+sWant = true;
+if (fresh) { sWantAt = now; … }                     // stale 时重新计时
+```
+
+残留的旧意图如果已经「逻辑过期」，`markPending` 把它当作新意图重新起算 `sWantAt`。日志区分三种情况：新意图（无后缀）、`(refresh)`（沿用未过期意图、不续期）、`(stale-restart age=…ms)`（残留重启）。
+
+**不破坏 TTL 语义**：守护窗口内每 4~30 秒补发 START 仍走 refresh、不刷新 `sWantAt`（保留「防止无限续期、避免用户隔很久打开 App 被突然弹进 Car+」的防护）；只有 age 已越过 TTL 的残留意图才重新起算。
+
+## 三、验证
+
+- badging `1000423 / 1.0.4-beta.23`、zipalign OK、v3 同证书（SHA-1 `48563477…`，可覆盖安装）；
+- 模拟器自证 `CONNSEL_BOOT app=1.0.4-beta.23/1000423`、`CARPLUS_AUTO mark reason=…`（fresh）、`armed open-intent count=1`，无崩溃；
+- dexdump 回读新日志字符串 `(stale-restart age=` 与版本字符串 `1.0.4-beta.23` 均在 dex；
+- 经两轮 review：无功能性 bug，历史功能逐一核对未破坏（本轮只改 `CarPlusAuto.java` 一处 + 版本号，smali 零改动）。
+
+---
+
 # ColorPlay 1.0.4-beta.22 更新日志
 
 版本：1.0.4-beta.22（versionCode 1000422）
