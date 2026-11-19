@@ -279,7 +279,24 @@ public final class AudioRescue {
             long sentFps = readLong(line, "sent_fps_x100=");
             if (sentFps > 0L) {
                 AutoConnectMode.noteAlive(appCtx != null ? appCtx : ctx);
+                /* beta.24：媒体打点单独记一份，供守护强启区分「切屏静默」与「媒体真死」。 */
+                AutoConnectMode.noteMediaAlive();
             }
+        }
+        /* 1.0.4-beta.24：控制通道心跳也算「会话活着」的硬证据。
+           11-19 日志里车机 changeModes 把屏幕资源切走（SCREEN_OWNER_PHONE=false），
+           原生源 NATIVE_VIDEO_VISIBILITY=PAUSE，音视频流全停；但控制通道完全活着：
+           FEEDBACK 每秒一条、车机回 200，静默期约 290 条直到强启前一秒。守护的
+           aliveRecently() 只认媒体流打点 → 5 分钟窗口过期 → 把这条心跳正常的
+           会话当卡死强启，切回来时源已被清，连不上（修法 A：保持连接等用户切回，
+           车机再发 changeModes 时走 CARPLAY_UI_RESUME + IDR 恢复画面）。
+           只在 status=200 时打点——失败响应不是存活证据；noteAlive 内部 20s
+           落盘节流，心跳每秒一行也不会增加 I/O。
+           兜底：心跳只刷新 noteAlive 戳（首击档位 + 强启的 150s 心跳宽限），
+           不刷新 noteMediaAlive 戳；媒体流与心跳都停约 300s（媒体窗口）后
+           守护仍会强启，不会无限期挂起。 */
+        if (line.startsWith("CARPLAY_RESPONSE op=FEEDBACK status=200 ")) {
+            AutoConnectMode.noteAlive(appCtx != null ? appCtx : ctx);
         }
         String queued = pollOutbox();
         if (queued != null) {
@@ -479,6 +496,8 @@ public final class AudioRescue {
                与「冷启动」，前者 40 秒就拨号、后者才等 5 分钟。
                noteAlive 内部有 20 秒落盘节流，这里每秒都可能走到。 */
             AutoConnectMode.noteAlive(appCtx);
+            /* beta.24：音频包增长=媒体在推，单独记一份给守护强启判据。 */
+            AutoConnectMode.noteMediaAlive();
             /* 确认在真出声：结束重试链、清计数、顺手清掉过期的失败状态 */
             lastAdvanceAt = now;
             stuckWindows = 0;

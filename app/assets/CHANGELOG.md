@@ -16,6 +16,40 @@
 
 ---
 
+# ColorPlay 1.0.4-beta.24 更新日志
+
+版本：1.0.4-beta.24（versionCode 1000424）
+更新日期：2026-11-19
+基线：**1.0.4-beta.23**（用户已装到手机，故新开版本号）
+性质：**针对 11-19 真机日志的修复**——「车机切走屏幕后会话被守护误判卡死强启，切回来时源已被清，连不上」。按用户选定的**修法 A：保持连接、等用户切回来继续看画面**。经两轮 review，历史 10 项功能均核对未破坏。
+
+## 一、根因：存活证据缺了「控制通道心跳」
+
+真机日志（一加 16 / ColorOS 17，beta.23）里，车机在 09:12:44 发 `changeModes` 把屏幕资源切走（`CARPLAY_SCREEN_OWNER_PHONE=false`），原生源 `NATIVE_VIDEO_VISIBILITY=PAUSE`，音视频流全停。但控制通道**完全活着**：`CARPLAY_RESPONSE op=FEEDBACK status=200` 每秒一条、车机都回 200，静默期约 290 条直到强启前一秒。
+
+守护的 `aliveRecently()` 只认媒体流打点（AUDIO_FLOW / VIDEO_FLOW），5 分钟窗口过期后变假；三个强启条件同时成立（`ready=down` + `sinceRecovery>150s` + `!aliveRecently()`），09:17:47 强启 `age=386289ms` 把会话掐断。强启后复用残留源重连，两次事件通道在 MEDIA_READY 后 1.8ms / 1ms 就 0 字节 EOF，恢复 1/3、2/3 全失败，彻底连不上。
+
+**关键证据**：同份日志 HISTORY 3 有完整的「切走→切回」闭环——09:10:34 切走 → 09:10:35.423 归还屏幕（`CARPLAY_UI_RESUME_REQUESTED session_retained=true`）→ 09:10:36.131 `ACTUAL_NATIVE_IDR_ACCEPTED` → 09:10:41 `VIDEO_FLOW sent_fps_x100=2946` 恢复推流。**只要会话源被保留，切回来约 2 秒就能接着看画面。**
+
+## 二、修复（修法 A + 强启兜底）
+
+只改 2 个 Java 文件 + 版本号，smali 零改动：
+
+1. **`AudioRescue.onLog` 新增 FEEDBACK 心跳打点**：`CARPLAY_RESPONSE op=FEEDBACK status=200 ` 也调 `noteAlive()`，让控制通道活着成为存活硬证据；只在 status=200 时打，失败响应不算。
+2. **新增 `noteMediaAlive()` + `sessionAliveForGuard()` 双窗口判据**（两轮 review 抓出的兜底缺口）：媒体打点（音频包增长 / 视频帧）单独记 `sLastMediaAliveAt`，心跳只刷新 `noteAlive` 戳。守护强启前置从 `!aliveRecently()` 改为 `!sessionAliveForGuard()`——媒体流 300s 内有活动**或**心跳 150s 内有活动才算活着。
+   - 切屏静默但心跳在：前 150s 不强启，留足切回窗口（修法 A 生效）；
+   - 心跳也停或超 150s：恢复强启兜底，不会无限期挂起（堵住 review 抓的 P1）；
+   - 媒体流正常推（哪怕心跳停）：300s 媒体窗口照常保活，beta.22 行为不变。
+
+## 三、验证
+
+- badging `1000424 / 1.0.4-beta.24`、zipalign OK、v3 同证书（SHA-1 `48563477…`，可覆盖安装）；
+- APK 883,277 B / MD5 `abdeea91a2696b02a6a6a39d1841732a`；模拟器自证 `CONNSEL_BOOT app=1.0.4-beta.24/1000424`，无崩溃；
+- dexdump 回读新字符串 `noteMediaAlive` / `sessionAliveForGuard` / `CARPLAY_RESPONSE op=FEEDBACK status=200 ` 均在 dex；8 项旧功能字符串（aliveRecently / R3 / VIDEO_FLOW / GUARD_RECOVERY_* / stale-restart / recoveryActivityAt）全保留；
+- 经两轮 review：修法 A 机制成立、无功能性 bug；历史 b0/c0 锁存、自动恢复、首击三档、管线救援、MFi、断开静默、守护强启、视频流打点、CarPlus 意图残留、SessionGuard 共 10 项未破坏。
+
+---
+
 # ColorPlay 1.0.4-beta.23 更新日志
 
 版本：1.0.4-beta.23（versionCode 1000423）

@@ -144,7 +144,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.23";
+    public static final String BUILD_REV = "1.0.4-beta.24";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
@@ -953,6 +953,10 @@ public final class AutoConnectMode {
     private static volatile long sManualAt;
     /** 最近一次「确认会话真的活着」的时刻（{@code elapsedRealtime}），0 = 本进程没见过。 */
     private static volatile long sLastAliveAt;
+    /** 最近一次「媒体流真的在推」（音频包增长 / 视频帧发出）的时刻，0 = 本进程没见过。
+        beta.24：与控制通道心跳分开记，专供守护强启判据区分「切屏静默但会话活着」
+       与「心跳还在但媒体彻底死了」，两者兜底行为不同。 */
+    private static volatile long sLastMediaAliveAt;
     /** 最近一次「用户手动接管」的时刻（{@code elapsedRealtime}），供 Dashboard 让位。 */
     private static volatile long sUserTakeoverAt;
     /**
@@ -1049,13 +1053,17 @@ public final class AutoConnectMode {
     /**
      * 会话确认活着时打点，供 {@link #firstHitDelayMs()} 判断「这是热恢复还是冷启动」。
      *
-     * <p>调用点有四处，覆盖互不依赖的存活证据：</p>
+     * <p>调用点有五处，覆盖互不依赖的存活证据：</p>
      * <ul>
      *   <li>{@code AudioRescue.onFlow}：{@code sent_packets_total} 在增长 ——
      *       最硬的证据，说明真的在出声；</li>
      *   <li>{@code AudioRescue.onLog} 的 {@code VIDEO_FLOW}（beta.22 补）：
      *       {@code sent_fps_x100>0}，说明真的在出画面。补这一处是因为 11-17 PMM110
      *       日志里会话只推视频、零条 AUDIO_FLOW，仅靠音频打点会让存活窗口过期；</li>
+     *   <li>{@code AudioRescue.onLog} 的 {@code CARPLAY_RESPONSE op=FEEDBACK
+     *       status=200}（beta.24 补）：控制通道心跳仍在正常往返。补这一处是因为
+     *       11-19 日志里车机切走屏幕、音视频全停但 FEEDBACK 持续 5 分钟，
+     *       仅靠媒体流打点会把这条活会话误杀；</li>
      *   <li>{@code guardTick} 的 {@code ready == LINK_UP} 分支；</li>
      *   <li>{@code cancelGuard("connected")} —— 守护连上就收手，这一枪必须补，
      *       否则「连上后守护退出、之后再没有打点」。</li>
@@ -1063,6 +1071,10 @@ public final class AutoConnectMode {
      *
      * <p>落盘按 {@link #ALIVE_PERSIST_GAP_MS} 节流：音频流每秒都在报，
      * 每次 {@code apply()} 会把内存里的整份 prefs 复制一遍。</p>
+     *
+     * <p>beta.24：媒体打点（前两处）额外调 {@link #noteMediaAlive()} 单独记
+     * 一份；控制通道心跳（第三处 FEEDBACK）只写本戳、不写媒体戳，避免心跳
+     * 无限延长守护强启的宽限。</p>
      */
     public static void noteAlive(Context c) {
         long now = SystemClock.elapsedRealtime();
@@ -1087,6 +1099,38 @@ public final class AutoConnectMode {
         } catch (Throwable ignored) {
             /* 落盘失败不影响进程内判断 */
         }
+    }
+
+    /**
+     * 媒体流（音频包增长 / 视频帧发出）刚打过点，只更新进程内时间戳。
+     *
+     * <p>beta.24 从 {@link #noteAlive(Context)} 里拆出：媒体打点既要喂首击档位，
+     * 也要喂守护强启判据；而控制通道心跳（FEEDBACK 200）只该喂前者、不该无限
+     * 延长后者的宽限。两个用途用两个字段，互不污染。不落盘、不写永久键——
+     * 媒体打点每秒都有，落盘交给 noteAlive 的 20s 节流。</p>
+     */
+    public static void noteMediaAlive() {
+        sLastMediaAliveAt = SystemClock.elapsedRealtime();
+    }
+
+    /**
+     * 守护强启前的「会话还活着」判定：媒体流在推，或控制通道心跳最近还在。
+     *
+     * <p>beta.24：修法 A 让车机切走屏幕后守护不再误杀活会话；但 FEEDBACK 每
+     * 秒一条会让 {@link #aliveRecently()} 恒真，若直接用它做强启前置条件，
+     * 「心跳活但媒体死、用户又不切回」就永远等不到兜底。这里用两个独立窗口：
+     * 媒体流 {@link #HOT_RECOVERY_WINDOW_MS}（300s，与首击档位一致）、心跳
+     * {@link #GUARD_RECOVERY_QUIET_MS}（150s，一个恢复周期有余）。切屏静默
+     * 150s 内不强启、留足切回窗口；超过则恢复强启兜底。</p>
+     */
+    private static boolean sessionAliveForGuard() {
+        long now = SystemClock.elapsedRealtime();
+        long media = sLastMediaAliveAt;
+        if (media != 0L && now - media >= 0L && now - media < HOT_RECOVERY_WINDOW_MS) {
+            return true;
+        }
+        long alive = sLastAliveAt;
+        return alive != 0L && now - alive >= 0L && now - alive < GUARD_RECOVERY_QUIET_MS;
     }
 
     /**
@@ -1499,7 +1543,7 @@ public final class AutoConnectMode {
                     && rec >= startAt - GUARD_RECOVERY_LOOKBACK_MS)
                     ? (now - rec) : (now - startAt);
             if (ready == LINK_DOWN && sinceRecovery > GUARD_RECOVERY_QUIET_MS
-                    && !aliveRecently() && !sGuardForcedRestart) {
+                    && !sessionAliveForGuard() && !sGuardForcedRestart) {
                 boolean doIt = false;
                 synchronized (LOCK) {
                     if (sGuardOn && !sGuardForcedRestart) {
