@@ -144,7 +144,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.24";
+    public static final String BUILD_REV = "1.0.4-beta.25";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
@@ -292,6 +292,20 @@ public final class AutoConnectMode {
        在恢复中途误强启（beta.20 的故障）。取 5 秒 > 一个 tick(4s)，覆盖这种
        相邻情形；又远小于恢复周期(91s)，不会把上次会话的陈旧打点误当本次活动。 */
     private static final long GUARD_RECOVERY_LOOKBACK_MS = 5000L;
+
+    /* beta.25：native 恢复「已放弃主动重连、转为被动监听」后的缩短兜底窗口。
+       11-20 日志里事件通道 EOF（07:42:10）后 native 连续两次重建事件通道都立刻
+       EOF（1/3、2/3），随后打 "Recovery listening for selected receiver"
+       （07:42:15）——这条日志只在 c0=true（原生源保留）的恢复路径出现，表示
+       native 自己已经不再主动重建，只在等车机重新连进来；车机不来时会话就一直
+       「保活但不推流」，只能靠用户手动断开重连。此窗口内守护用 15 秒（而非
+       150 秒）判据强启，给用户无人值守时一次自动重建机会。
+       切屏 changeModes 不产生这条日志（11-20 07:53:57 实证），beta.24 的
+       150 秒切屏保护不受影响。上限 120 秒避免标志永久化。 */
+    private static final long RECOVERY_ABANDONED_GRACE_MS = 15000L;
+    private static final long RECOVERY_ABANDONED_MAX_MS = 120000L;
+    /** beta.25：最近一次「native 放弃主动恢复、转为被动监听」的时刻（elapsedRealtime），0 = 本守护窗口内没见过。 */
+    private static volatile long sRecoveryAbandonedAt;
     private static boolean sGuardForcedRestart;
 
     /* ---- 冻结补偿（resumeAfterFreeze）的两条限制 ----
@@ -1125,12 +1139,49 @@ public final class AutoConnectMode {
      */
     private static boolean sessionAliveForGuard() {
         long now = SystemClock.elapsedRealtime();
-        long media = sLastMediaAliveAt;
-        if (media != 0L && now - media >= 0L && now - media < HOT_RECOVERY_WINDOW_MS) {
+        if (mediaAliveWithin(now, HOT_RECOVERY_WINDOW_MS)) {
             return true;
         }
         long alive = sLastAliveAt;
         return alive != 0L && now - alive >= 0L && now - alive < GUARD_RECOVERY_QUIET_MS;
+    }
+
+    /** 媒体流在最近 {@code windowMs} 内是否真的在推（只认媒体，不认控制心跳）。 */
+    private static boolean mediaAliveWithin(long now, long windowMs) {
+        long media = sLastMediaAliveAt;
+        return media != 0L && now - media >= 0L && now - media < windowMs;
+    }
+
+    /**
+     * beta.25：记录「native 恢复已放弃、转为被动监听」。
+     *
+     * <p>由 {@code AudioRescue.onLog} 在看到服务打出
+     * {@code Recovery listening for selected receiver; native source remains alive}
+     * 时调用。该日志只在 {@code c0=true}（原生源保留）的恢复路径出现：
+     * 普通冷启动打的是 "Listening for the selected paired receiver"。
+     * 它和切屏的 {@code changeModes} 是完全不同的两条路径，不会互相污染。</p>
+     *
+     * <p>只记本进程时间戳、不落盘：恢复放弃后守护若被回收，重启会重新挂守护，
+     * 那时按常规 150 秒判据即可，不值得为一次过期的放弃信号做 I/O。</p>
+     */
+    public static void noteRecoveryAbandoned(Context c) {
+        long now = SystemClock.elapsedRealtime();
+        long prev = sRecoveryAbandonedAt;
+        sRecoveryAbandonedAt = now;
+        if (c != null) {
+            log(c, "recovery abandoned at=native-listening"
+                    + (prev != 0L ? " prev_age=" + (now - prev) + "ms" : ""));
+        }
+    }
+
+    /** 恢复放弃信号是否在有效窗口内（15s 宽限之后、120s 上限之前）。 */
+    private static boolean recoveryAbandonedActive(long now) {
+        long at = sRecoveryAbandonedAt;
+        if (at == 0L) {
+            return false;
+        }
+        long age = now - at;
+        return age >= RECOVERY_ABANDONED_GRACE_MS && age < RECOVERY_ABANDONED_MAX_MS;
     }
 
     /**
@@ -1302,6 +1353,7 @@ public final class AutoConnectMode {
                 sGuardTries = 0;
                 sGuardSawService = false;
                 sGuardForcedRestart = false;
+                sRecoveryAbandonedAt = 0L;
                 sGuardStartAt = SystemClock.elapsedRealtime();
                 sGuardLastState = null;
             }
@@ -1341,6 +1393,7 @@ public final class AutoConnectMode {
             sGuardTries = 0;
             sGuardSawService = false;
             sGuardForcedRestart = false;
+            sRecoveryAbandonedAt = 0L;
             sGuardCtx = null;
             sGuardAddr = null;
             sGuardLastState = null;
@@ -1542,12 +1595,25 @@ public final class AutoConnectMode {
             long sinceRecovery = (rec > 0L && rec <= now
                     && rec >= startAt - GUARD_RECOVERY_LOOKBACK_MS)
                     ? (now - rec) : (now - startAt);
-            if (ready == LINK_DOWN && sinceRecovery > GUARD_RECOVERY_QUIET_MS
-                    && !sessionAliveForGuard() && !sGuardForcedRestart) {
+            /* beta.25：native 已明确放弃主动恢复时，不再给 150 秒的恢复周期宽限，
+               改用 15 秒判据；两个时钟各自独立——abandon 信号由服务 :cond_3 打点，
+               sinceRecovery 仍取服务 R3() 的最近恢复尝试，若放弃后又起了新恢复，
+               R3 刷新会把强启自然推后，不会抢在新恢复中途。
+               媒体流若仍在推（15 秒内 VIDEO_FLOW / AUDIO_FLOW 打点）就不强启，
+               避免掐断「已转被动监听、但流其实还在」的活会话。切屏不走这条日志，
+               仍由 sessionAliveForGuard() 的媒体 300s + 心跳 150s 双窗口保护。 */
+            boolean abandoned = recoveryAbandonedActive(now);
+            long quietMs = abandoned ? RECOVERY_ABANDONED_GRACE_MS : GUARD_RECOVERY_QUIET_MS;
+            boolean alive = abandoned
+                    ? mediaAliveWithin(now, RECOVERY_ABANDONED_GRACE_MS)
+                    : sessionAliveForGuard();
+            if (ready == LINK_DOWN && sinceRecovery > quietMs
+                    && !alive && !sGuardForcedRestart) {
                 boolean doIt = false;
                 synchronized (LOCK) {
                     if (sGuardOn && !sGuardForcedRestart) {
                         sGuardForcedRestart = true;
+                        sRecoveryAbandonedAt = 0L;
                         doIt = true;
                     }
                 }
@@ -1569,7 +1635,8 @@ public final class AutoConnectMode {
                         noteStart("guard-forced");
                         log(c, "guard forced restart age=" + age + "ms"
                                 + " sinceRecovery=" + sinceRecovery + "ms ready=false"
-                                + " note=service-alive-but-not-ready");
+                                + " note=" + (abandoned ? "native-recovery-abandoned"
+                                        : "service-alive-but-not-ready"));
                     } catch (Throwable t) {
                         log(c, "guard forced restart blocked: "
                                 + t.getClass().getSimpleName());

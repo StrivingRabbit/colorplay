@@ -14,6 +14,36 @@
 > `/tmp`，**官方没有发布过**。本文件里的 1.0.4-beta.5 指的是下面这一版
 > （方向盘按键 + 自动连接）。若手里有更早的 beta.5 包，请以本文件为准重新安装。
 
+# ColorPlay 1.0.4-beta.25 更新日志
+
+版本：1.0.4-beta.25（versionCode 1000425）
+更新日期：2026-11-20
+基线：**1.0.4-beta.24**（用户已装到手机，故新开版本号）
+性质：**针对 11-20 真机日志的修复**——「车机事件通道 EOF 后 native 自恢复连续失败、会话停在『保活但不推流』，只能手动断开重连」。经两轮 review，beta.17~24 的历史修复均核对未破坏。
+
+## 一、根因：native 放弃主动恢复后，守护仍按完整恢复周期等待
+
+11-20 日志（一加 16 / ColorOS 17，beta.24）里 15:41:22 会话刚连上 8 秒，车机侧就把 RTSP 事件通道关掉（`CARPLAY_EVENT_INPUT point=TRANSPORT_END ... stage=ENDED`，07:42:10）。服务连续两次重建事件通道都立刻再次 EOF（Recovering 1/3、2/3），07:42:15 打出 `Recovery listening for selected receiver; native source remains alive`——**这句代表 native 已放弃主动重连，只等车机自己连回来**。车机不来，会话就停在「控制心跳还在、但视频流不再送出」的状态，用户 38 秒后手动断开重连才恢复。
+
+守护原本的兜底是 150 秒（beta.22 按真机恢复周期 91~99s 设的宽限）。对「native 自己都放弃了」的场景，这个宽限没有意义：无人值守时会话会一直卡着。
+
+## 二、修复（只在新信号命中时缩短兜底）
+
+改 1 处 smali + 2 个 Java 文件 + 版本号：
+
+1. **服务侧精确打点**（`WirelessCarPlayService.smali`）：在 `c0=true`（原生源保留）专属的 `:cond_3` 恢复监听分支、`Recovery listening…` 日志打印前，调用 `AutoConnectMode.noteRecoveryAbandoned()`。冷启动走 `:cond_2`，不会误命中。
+2. **`AutoConnectMode` 新增短窗口判据**：`sRecoveryAbandonedAt` 记下放弃时刻；命中后守护强启宽限从 150s 缩到 15s（`RECOVERY_ABANDONED_GRACE_MS`），上限 120s 防止标志永久化。两个时钟独立：若放弃后又有新恢复尝试，`R3()` 刷新会把强启自然推后。
+3. **`sessionAliveForGuard()` 拆出 `mediaAliveWithin()`**：放弃路径下只认媒体流打点（15s 内有 VIDEO_FLOW/AUDIO_FLOW 就不强启），不认控制心跳——避免「心跳还在但媒体早停」继续卡死；也避免掐断「已转被动监听但流还在」的活会话。
+
+**切屏保护不变**：`changeModes` 不打这句日志（11-20 07:53:57 实证），beta.24 的媒体 300s + 心跳 150s 双窗口照常工作，切走后等用户切回约 2 秒恢复画面。
+
+## 三、验证与 review
+
+- badging `1000425 / 1.0.4-beta.25`、zipalign OK、v3 同证书（可覆盖安装）；
+- dexdump 回读：`invoke-static {v1}, AutoConnectMode.noteRecoveryAbandoned` 恰在 `const-string "Recovery listening…"` 之前，`:cond_2` 冷启动分支无此调用；`classes2.dex` 中方法定义与日志串 `recovery abandoned at=native-listening` 均在；
+- **第一轮 review** 抓出并修掉一个关键 bug：最初把检测写在 `AudioRescue.onLog`，但这句日志走服务自身的 `i1()`→`c0.g()` 通道、不经过 `i0` 回调桥，`AudioRescue` 根本收不到——已改为 smali 唯一打印点直接打点；
+- **第二轮 review**：切屏/冷启动/手动断开/多轮恢复/新恢复 R3 刷新/120s 上限/一次强启上限共 7 个边界核对通过；b0 锁存清零、c0 保留、自动恢复、首击三档、管线救援、MFi、CarPlus 意图残留、SessionGuard 共 8 项历史修复未破坏。
+
 ---
 
 # ColorPlay 1.0.4-beta.24 更新日志

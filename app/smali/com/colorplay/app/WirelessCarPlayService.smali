@@ -14486,6 +14486,13 @@
 
     .line 135
     :cond_3
+    # ColorPlay 1.0.4-beta.25：原生源保留（c0=true）的恢复已放弃主动重连、转为
+    # 被动监听。这里是最精确的打点位置——只有这条恢复路径会走到 :cond_3，
+    # 冷启动的 "Listening for the selected paired receiver" 在 :cond_2，互不干扰。
+    # 让守护把强启宽限从 150s 缩到 15s，避免车机不回来时会话一直「保活但不推流」。
+    # v1 此时仍是本服务实例（Context 子类），上方 :cond_2 分支用它调 a3() 后已 goto。
+    invoke-static {v1}, Lcom/colorplay/app/AutoConnectMode;->noteRecoveryAbandoned(Landroid/content/Context;)V
+
     const-string v2, "Recovery listening for selected receiver; native source remains alive"
 
     .line 136
