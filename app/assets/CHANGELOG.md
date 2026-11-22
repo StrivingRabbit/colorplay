@@ -14,6 +14,33 @@
 > `/tmp`，**官方没有发布过**。本文件里的 1.0.4-beta.5 指的是下面这一版
 > （方向盘按键 + 自动连接）。若手里有更早的 beta.5 包，请以本文件为准重新安装。
 
+# ColorPlay 1.0.4-beta.26 更新日志
+
+版本：1.0.4-beta.26（versionCode 1000426）
+更新日期：2026-11-22
+基线：**1.0.4-beta.25**（用户已装到手机，故新开版本号）
+性质：**针对 11-22 真机日志的修复**——「下车后上车连不上」。经两轮 review，beta.17~25 的历史修复均核对未破坏。
+
+## 一、根因：beta.25 的 abandoned 短窗口强启，把「下车」误当成「断联卡死」
+
+11-22 日志（一加 16 / ColorOS 17，beta.25，车机 PMM110）里，下车（车机断电）在 09:23:37 表现为事件通道 EOF → native 恢复 1/3、2/3 失败 → 09:23:44 打出 `Recovery listening…`（abandoned）。**但 2/3 的 reason 是 `BOOTSTRAP_WIFI_SELECTED_NETWORK_LOST`（车机热点已丢）**——这与 11-20 的「断联但车机还在线」（wifi 复用 `RECOVERY_REUSE_SELECTED_WIFI`）是两种完全不同的情况。
+
+beta.25 只看「abandoned」就短窗口强启，于是 09:24:01 在车机已断电时强启（`note=native-recovery-abandoned`），反复 RFCOMM 失败，加速会话恶化。随后 09:29:30 车机回来，服务重新 START，但守护的 `sinceRecovery` 仍按「距挂守护」累积到 184 秒，在服务刚重启 2 秒就再次强启（`age=184743ms`），打断刚建立的连接。
+
+## 二、修复（两处，只改 AutoConnectMode.java + 版本号，smali 零改动）
+
+1. **abandoned 强启加「车机热点在线」前置**：`carOnline = abandoned && currentWifiHandle(c) != 0`。热点（未 validated WIFI）还在 = 断联（车机在线），保留 15 秒短窗口强启；热点已丢 = 下车（车机断电），回退常规 150 秒宽限、不强启，保持被动监听等车机回来。
+2. **link down→up 边沿重置强启计时**：新增 `sGuardLinkUpAt`，记录「服务从没跑（link=down）到重新活动（link=up）」的时刻；无恢复打点时强启计时从这一刻重新起算，不再拿断电期间累积的 age 误强启。只认 down→up 边沿（unknown→up 是反射抖动，不重置）。
+
+## 三、验证与 review
+
+- badging `1000426 / 1.0.4-beta.26`、zipalign OK、v3 同证书（可覆盖安装）；
+- dexdump 回读 `currentWifiHandle` / `sGuardLinkUpAt` / `sGuardPrevLink` / `native-recovery-abandoned` 均在 classes2.dex；
+- **第一轮 review**：修复 1 的 `currentWifiHandle` 只在 abandoned 窗口内调用（性能可控）；修复 2 的边沿只认 down→up，skipped-running 挂守护时 sGuardLinkUpAt 保持 0、base 回退 startAt，行为与原一致；
+- **第二轮 review**：11-20 断联场景（热点还在）短窗口强启仍生效；切屏不产生 abandoned，beta.24 双窗口保护不变；beta.20/21/22 的恢复打点、150s 阈值、5s 回溯语义均未动；8 项历史修复（b0/c0 锁存、自动恢复、首击三档、管线救援、MFi、CarPlus 意图残留、SessionGuard、事件通道 EOF 兜底）未破坏。
+
+---
+
 # ColorPlay 1.0.4-beta.25 更新日志
 
 版本：1.0.4-beta.25（versionCode 1000425）

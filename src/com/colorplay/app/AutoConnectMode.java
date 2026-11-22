@@ -144,7 +144,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AutoConnectMode {
 
     /** 本类所在构建的版本标识，只用于日志自证；改版本号时同步 {@code app/apktool.yml}。 */
-    public static final String BUILD_REV = "1.0.4-beta.25";
+    public static final String BUILD_REV = "1.0.4-beta.26";
 
     /**
      * 同一 versionCode 内的重建序号，只写进 {@code CONNSEL_BOOT} 自证行。
@@ -386,6 +386,14 @@ public final class AutoConnectMode {
     private static long sGuardStartAt;
     /** 上一轮 tick 的判定结果：只在<b>变化</b>时打日志，否则 8 分钟能刷上百行。 */
     private static String sGuardLastState;
+    /** beta.26：本轮守护里最近一次「link 从非 up 变 up」的时刻（elapsedRealtime）。
+        服务在 link=down 阶段（等车机回来）挂守护时，强启计时原本按「距挂守护」
+        累积；车机回来服务重新 START（link 变 up）后若不重置，会拿断电期间累积的
+        age 立刻强启、打断刚建立的连接（11-22 日志 09:29:32 强启 age=184743ms）。
+        记录 link 转 up 的时刻，让无恢复打点时强启计时从这里重新起算。 */
+    private static long sGuardLinkUpAt;
+    /** 上一轮 tick 观察到的 link 三态，用于识别「从非 up 变 up」的边沿。 */
+    private static int sGuardPrevLink;
 
     /** 反射缓存：{@code WirelessCarPlayService.s1()}（running && ready）。 */
     private static volatile Method sS1Method;
@@ -1354,6 +1362,8 @@ public final class AutoConnectMode {
                 sGuardSawService = false;
                 sGuardForcedRestart = false;
                 sRecoveryAbandonedAt = 0L;
+                sGuardLinkUpAt = 0L;
+                sGuardPrevLink = LINK_UNKNOWN;
                 sGuardStartAt = SystemClock.elapsedRealtime();
                 sGuardLastState = null;
             }
@@ -1539,6 +1549,18 @@ public final class AutoConnectMode {
             return;
         }
         int link = linkState();
+        /* beta.26：识别「link 从非 up 变 up」的边沿并记录时刻。服务在 link=down
+           阶段挂守护（reason=session-end/bt-wait）时，车机回来服务重新 START 会
+           让 link 转 up；若不重置计时，强启会拿断电期间累积的 age 立刻打断刚建立
+           的连接。这里把边沿时刻记进 sGuardLinkUpAt，供 link==UP 分支使用。 */
+        synchronized (LOCK) {
+            /* 只认「down→up」边沿：down 表示服务没在跑，转 up 才是「服务重新活动」；
+               unknown 是反射暂时探测不到，服务可能一直活着，转 up 不该重置计时。 */
+            if (link == LINK_UP && sGuardPrevLink == LINK_DOWN) {
+                sGuardLinkUpAt = now;
+            }
+            sGuardPrevLink = link;
+        }
         if (link == LINK_UNKNOWN) {
             noteGuardState(c, "link-unknown");
             /* 探测不到会话状态就不补发：补发可能打断正在建立的会话，
@@ -1592,9 +1614,20 @@ public final class AutoConnectMode {
                296ms，这点回溯让它仍算有效活动；但更早的陈旧打点（上次会话遗留）
                仍按「无本次恢复」回退到 age，避免 beta.20 那种刚挂上就强启的回归。 */
             long rec = lastRecoveryAt();
+            /* beta.26：无恢复打点时的计时基准，从「距挂守护」改为「距最近一次 link
+               down→up 边沿」。down→up 表示服务真的重新活动了，比挂守护时刻更能代表
+               「这一轮连接开始」。skipped-running 挂守护时 link 已是 up、prev 是
+               UNKNOWN 不是 DOWN，sGuardLinkUpAt 保持 0，base 回退 startAt，与原行为
+               一致；只有 link=down 挂守护（session-end/bt-wait）后车机回来才记录边沿，
+               不影响 beta.20/21/22 的语义。 */
+            long linkUpAt;
+            synchronized (LOCK) {
+                linkUpAt = sGuardLinkUpAt;
+            }
+            long base = linkUpAt > startAt ? linkUpAt : startAt;
             long sinceRecovery = (rec > 0L && rec <= now
                     && rec >= startAt - GUARD_RECOVERY_LOOKBACK_MS)
-                    ? (now - rec) : (now - startAt);
+                    ? (now - rec) : (now - base);
             /* beta.25：native 已明确放弃主动恢复时，不再给 150 秒的恢复周期宽限，
                改用 15 秒判据；两个时钟各自独立——abandon 信号由服务 :cond_3 打点，
                sinceRecovery 仍取服务 R3() 的最近恢复尝试，若放弃后又起了新恢复，
@@ -1603,8 +1636,17 @@ public final class AutoConnectMode {
                避免掐断「已转被动监听、但流其实还在」的活会话。切屏不走这条日志，
                仍由 sessionAliveForGuard() 的媒体 300s + 心跳 150s 双窗口保护。 */
             boolean abandoned = recoveryAbandonedActive(now);
-            long quietMs = abandoned ? RECOVERY_ABANDONED_GRACE_MS : GUARD_RECOVERY_QUIET_MS;
-            boolean alive = abandoned
+            /* beta.26：abandoned 只代表「native 放弃主动恢复」，不等于「车机还在线」。
+               11-22 日志里下车（车机断电）同样是 事件通道 EOF → 恢复 1/3、2/3 失败 →
+               abandoned，但随后 2/3 的 reason 是 BOOTSTRAP_WIFI_SELECTED_NETWORK_LOST
+               （车机热点已丢）。此时 beta.25 的 15 秒短窗口强启是帮倒忙：车机不在，
+               强启只会反复 RFCOMM 失败，最终把会话搞到 NATIVE_CHANNEL_FAIL 彻底结束；
+               正确行为是保持被动监听等车机回来。用「车机热点（未 validated WIFI）
+               是否还在」区分两类：热点在=断联（11-20，wifi 复用），短窗口强启；
+               热点丢=下车，回退常规 150 秒宽限、不强启。 */
+            boolean carOnline = abandoned && currentWifiHandle(c) != 0L;
+            long quietMs = carOnline ? RECOVERY_ABANDONED_GRACE_MS : GUARD_RECOVERY_QUIET_MS;
+            boolean alive = carOnline
                     ? mediaAliveWithin(now, RECOVERY_ABANDONED_GRACE_MS)
                     : sessionAliveForGuard();
             if (ready == LINK_DOWN && sinceRecovery > quietMs
@@ -1635,7 +1677,7 @@ public final class AutoConnectMode {
                         noteStart("guard-forced");
                         log(c, "guard forced restart age=" + age + "ms"
                                 + " sinceRecovery=" + sinceRecovery + "ms ready=false"
-                                + " note=" + (abandoned ? "native-recovery-abandoned"
+                                + " note=" + (carOnline ? "native-recovery-abandoned"
                                         : "service-alive-but-not-ready"));
                     } catch (Throwable t) {
                         log(c, "guard forced restart blocked: "
